@@ -1,5 +1,5 @@
 import type { IconifyIcon } from "@iconify/react";
-import { harnessClients } from "../features/harness/harnessClients";
+import { harnessClients, type HarnessClient } from "../features/harness/harnessClients";
 import type { LlmCall, Model } from "../shared/api";
 import { appStore } from "../shared/store/appStore";
 import { themeOptions, type ThemeId } from "../shared/theme/theme";
@@ -30,23 +30,32 @@ export function commandPaletteCommands(input: {
   models: Model[];
   locale: string;
   theme: ThemeId;
+  visibleClients?: readonly HarnessClient[];
   navigate: (path: string) => void;
   close: () => void;
 }): PaletteCommand[] {
   const { calls, models, locale, theme, navigate, close } = input;
+  const clientsSource = input.visibleClients && input.visibleClients.length > 0 ? input.visibleClients : harnessClients;
   const go = (path: string) => () => { navigate(path); close(); };
   const pages: PaletteCommand[] = [
     { id: "page-overview", group: t("页面"), label: t("概览"), icon: navOverviewIcon, run: go("/") },
     { id: "page-calls", group: t("页面"), label: t("调用"), icon: navCallsIcon, run: go("/calls") },
     // 接入页里可以切换客户端，但常用客户端留在命令面板里直达。
-    { id: "page-harness", group: t("页面"), label: t("接入"), icon: navHarnessIcon, run: go("/harness/cursor") },
+    { id: "page-harness", group: t("页面"), label: t("接入"), icon: navHarnessIcon, run: go(clientsSource[0].path) },
     { id: "page-models", group: t("页面"), label: t("模型库"), icon: navModelsIcon, run: go("/models") },
     { id: "page-plugins", group: t("页面"), label: t("插件与扩展"), icon: navPluginsIcon, run: go("/plugins") },
     { id: "page-settings", group: t("页面"), label: t("系统设置"), icon: navSettingsIcon, run: go("/settings") },
     { id: "page-tutorial", group: t("页面"), label: t("使用教程"), icon: navTutorialIcon, run: go("/tutorial") },
   ];
-  // 「页面」一段必须连着排：分组标题按相邻项合并，中间插进别的组会把「页面」印两次。
-  const clients: PaletteCommand[] = harnessClients.map((client) => ({
+  const settingsCommands: PaletteCommand[] = [
+    { id: "settings-appearance", group: t("系统设置"), label: t("外观与语言"), keywords: "theme language appearance 主题 语言 外观", icon: navSettingsIcon, run: go("/settings?section=general") },
+    { id: "settings-harness-clients", group: t("系统设置"), label: t("接入客户端"), keywords: "harness clients cursor devin codex claude antigravity 接入 客户端 显示 开关", icon: navSettingsIcon, run: go("/settings?section=general") },
+    { id: "settings-usage", group: t("系统设置"), label: t("记录与用量"), keywords: "recording calls usage detailed 记录 详细 请求 响应", icon: navSettingsIcon, run: go("/settings?section=usage") },
+    { id: "settings-pricing", group: t("系统设置"), label: t("模型定价"), keywords: "pricing cost price 单价 价格 费用", icon: navSettingsIcon, run: go("/settings?section=usage&expand=pricing") },
+    { id: "settings-storage", group: t("系统设置"), label: t("存储管理"), keywords: "storage cleanup vacuum disk 存储 清理 空间", icon: navSettingsIcon, run: go("/settings?section=usage") },
+    { id: "settings-proxy", group: t("系统设置"), label: t("出网代理"), keywords: "proxy network 代理 网络", icon: navSettingsIcon, run: go("/settings?section=network") },
+  ];
+  const clients: PaletteCommand[] = clientsSource.map((client) => ({
     id: `page-harness-${client.id}`,
     group: t("接入模块"),
     label: client.label,
@@ -81,7 +90,7 @@ export function commandPaletteCommands(input: {
       run: go("/tutorial"),
     },
   ];
-  const modelCommands: PaletteCommand[] = models.slice(0, 8).map((model) => ({
+  const modelCommands: PaletteCommand[] = models.map((model) => ({
     id: `model-${model.model_hash}`,
     group: t("模型"),
     // 缺字段时逐级回退：标签总要有个能读的东西，也避免 undefined 进入 matchScore。
@@ -89,7 +98,7 @@ export function commandPaletteCommands(input: {
     hint: model.model_id,
     icon: navModelsIcon,
     keywords: `${model.model_id ?? ""} ${model.base_url ?? ""}`,
-    run: () => { navigate("/models"); close(); },
+    run: () => { const q = model.model_id || model.display_name || ""; navigate(q ? `/models?q=${encodeURIComponent(q)}` : "/models"); close(); },
   }));
   const callCommands: PaletteCommand[] = calls.slice(0, 40).map((call) => ({
     id: `call-${call.call_id}`,
@@ -102,7 +111,7 @@ export function commandPaletteCommands(input: {
     // 什么都不做（裸 api 的 rejection 没人接），现在至少会弹出一条提示。
     run: () => { void appStore.openCallDetails(call.call_id); close(); },
   }));
-  return [...pages, ...clients, ...actions, ...modelCommands, ...callCommands];
+  return [...pages, ...settingsCommands, ...clients, ...actions, ...modelCommands, ...callCommands];
 }
 
 function themeName(id: string) {

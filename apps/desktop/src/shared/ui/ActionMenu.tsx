@@ -63,25 +63,27 @@ export function ActionMenu({ label, items, disabled, icon, quiet = false }: {
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const menuId = useId();
   const [open, setOpen] = useState(false);
+  const [positioned, setPositioned] = useState(false);
   const [position, setPosition] = useState({ left: 0, top: 0 });
 
   useLayoutEffect(() => {
     if (!open || !trigger.current || !menu.current) return;
+    setPositioned(false);
     return autoUpdate(trigger.current, menu.current, () =>
       void computePosition(trigger.current!, menu.current!, {
         placement: "bottom-end",
         middleware: [offset(5), flip({ padding: 10 }), shift({ padding: 10 })],
-      }).then(({ x, y }) => setPosition({ left: x, top: y })));
+      }).then(({ x, y }) => { setPosition({ left: x, top: y }); setPositioned(true); }));
   }, [open]);
 
-  // 打开就把焦点交给第一项：菜单挂在 body 末尾，不主动接管焦点的话，按 Tab 只会从
-  // 触发器跳到页面里的下一个控件，菜单项永远够不到。
+  // 打开并把浮层定位完成后再接管焦点：首次渲染时 visibility 还是 hidden，
+  // 在定位前 focus() 会被浏览器忽略，导致键盘焦点留在触发器上。
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open || !positioned) return;
     const first = firstMenuItemIndex(items);
     if (first >= 0) itemRefs.current[first]?.focus();
     // items 变化不需要重新抢焦点：菜单打开期间只有点击与键盘两条路径。
-  }, [open]);
+  }, [open, positioned]);
 
   useEffect(() => {
     if (!open) return;
@@ -133,7 +135,9 @@ export function ActionMenu({ label, items, disabled, icon, quiet = false }: {
         ref={menu}
         className={styles.menu}
         role="menu"
-        style={{ left: position.left, top: position.top }}
+        data-floating-overlay="true"
+        style={{ left: position.left, top: position.top, visibility: positioned ? undefined : "hidden" }}
+        onPointerDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
           const current = itemRefs.current.findIndex((node) => node === document.activeElement);
           switch (event.key) {

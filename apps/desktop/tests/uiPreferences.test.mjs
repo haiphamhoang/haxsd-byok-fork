@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
-import { API_ROOT, installBrowserDoubles, startModuleLoader } from "./harness.mjs";
+import { API_ROOT, deferred, installBrowserDoubles, startModuleLoader } from "./harness.mjs";
 import { installAppBackend } from "./appBackend.mjs";
 
 installBrowserDoubles();
@@ -15,7 +15,7 @@ const loader = await startModuleLoader();
 test.after(() => loader.close());
 
 const DESKTOP = `${API_ROOT}/settings/desktop`;
-const PREFERENCE_FIELDS = ["theme", "locale", "tutorial_read", "pending_update", "devin_host_path", "devin_install_root", "disclosure"];
+const PREFERENCE_FIELDS = ["theme", "locale", "tutorial_read", "pending_update", "devin_host_path", "devin_install_root", "disclosure", "visible_harness_clients"];
 
 /**
  * 一个只认 /settings/desktop 的假服务端。
@@ -150,6 +150,46 @@ test("a preference the server cannot store is reported as unconfirmed", async ()
   assert.equal(getUiPreferences().theme, "default-dark", "这一次会话里仍然生效");
 });
 
+test("a rollback-enabled save restores previous harness clients when the server fails", async () => {
+  const settings = installDesktopSettings({ visible_harness_clients: ["cursor", "antigravity"] });
+  const { loadUiPreferences, saveUiPreferences, getUiPreferences } = await loadPreferences();
+  await loadUiPreferences();
+  settings.backend.route("PUT", DESKTOP, () => ({ status: 500, body: { message: "failed" } }));
+
+  const confirmed = await saveUiPreferences({ visibleHarnessClients: null }, { rollbackOnFailure: true });
+
+  assert.equal(confirmed, false);
+  assert.deepEqual(getUiPreferences().visibleHarnessClients, ["cursor", "antigravity"], "保存失败时回滚到之前的列表");
+});
+
+test("a rollback-enabled save restores when the server does not confirm the cleared list", async () => {
+  installDesktopSettings({ visible_harness_clients: ["cursor"] }, { echo: false });
+  const { loadUiPreferences, saveUiPreferences, getUiPreferences } = await loadPreferences();
+  await loadUiPreferences();
+
+  const confirmed = await saveUiPreferences({ visibleHarnessClients: null }, { rollbackOnFailure: true });
+
+  assert.equal(confirmed, false);
+  assert.deepEqual(getUiPreferences().visibleHarnessClients, ["cursor"]);
+});
+
+test("resetting harness clients during boot is not overwritten by the stale settings read", async () => {
+  const settings = installDesktopSettings({ visible_harness_clients: ["cursor", "codex", "antigravity"] });
+  const pendingGet = deferred();
+  settings.backend.route("GET", DESKTOP, () => pendingGet.promise);
+  const { loadUiPreferences, saveUiPreferences, getUiPreferences } = await loadPreferences();
+
+  const boot = loadUiPreferences();
+  assert.equal(await saveUiPreferences({ visibleHarnessClients: null }), true);
+  assert.equal(getUiPreferences().visibleHarnessClients, null, "重置后保留 null 标记，不删除字段");
+  assert.equal(settings.stored().visible_harness_clients, null);
+
+  pendingGet.resolve({ body: { silent_start: false, show_dock_icon: true, developer_mode: false, visible_harness_clients: ["cursor", "codex", "antigravity"] } });
+  await boot;
+
+  assert.equal(getUiPreferences().visibleHarnessClients, null, "启动时读到的旧列表不能覆盖启动期间的重置");
+});
+
 test("a failed boot read can be retried after the service recovers", async () => {
   const settings = installDesktopSettings({ theme: "midnight" });
   let attempts = 0;
@@ -192,17 +232,26 @@ test("unknown or malformed server values are treated as unset, not guessed", asy
     silent_start: false, show_dock_icon: true, developer_mode: false,
     theme: "solarized", locale: "fr-FR", tutorial_read: "yes", pending_update: { from: "1" },
     devin_host_path: "", devin_install_root: 42, disclosure: { good: true, bad: "yes" },
+    visible_harness_clients: ["unknown"],
   }), { disclosure: { good: true } });
+
+  assert.deepEqual(preferencesFromSettings({
+    silent_start: false, show_dock_icon: true, developer_mode: false,
+    visible_harness_clients: ["claude", "cursor", "invalid", "claude"],
+  }), { visibleHarnessClients: ["cursor", "claude"] });
 
   assert.equal(coversPreferences({ theme: "midnight" }, { theme: "midnight" }), true);
   assert.equal(coversPreferences({ theme: "default-dark" }, { theme: "midnight" }), false);
   assert.equal(coversPreferences({}, { theme: "midnight" }), false);
+  assert.equal(coversPreferences({}, { visibleHarnessClients: null }), true, "服务端返回 null 后前端规范化为缺席，也算覆盖完成");
   assert.equal(coversPreferences({ disclosure: { a: true, b: false } }, { disclosure: { a: true } }), true, "折叠状态按上传的键核对");
   assert.equal(coversPreferences({ disclosure: { a: false } }, { disclosure: { a: true } }), false);
 
   assert.deepEqual(preferencePatch({ tutorialRead: false }), { tutorial_read: false }, "false 也是值，不能被吞掉");
   assert.deepEqual(preferencePatch({ pendingUpdate: null }), { pending_update: null }, "null = 清空");
   assert.deepEqual(preferencePatch({ devinInstallRoot: "D:\\Devin" }), { devin_install_root: "D:\\Devin" });
+  assert.deepEqual(preferencePatch({ visibleHarnessClients: ["cursor", "codex"] }), { visible_harness_clients: ["cursor", "codex"] });
+  assert.deepEqual(preferencePatch({ visibleHarnessClients: null }), { visible_harness_clients: null });
   assert.deepEqual(preferencePatch({}), {});
 });
 
@@ -255,5 +304,5 @@ test("no production module outside the migration reads or writes the origin-boun
   }
   const migration = await readFile(new URL("../src/shared/store/uiPreferences.ts", import.meta.url), "utf8");
   assert.match(migration, /LEGACY_KEYS/, "迁移只允许发生在这一个模块里");
-  assert.deepEqual(PREFERENCE_FIELDS.length, 7);
+  assert.deepEqual(PREFERENCE_FIELDS.length, 8);
 });

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { pluginText, type CurrencyPricing, type ModelTokenPricing, type PricingMode, type TokenPrice } from "../../shared/api";
 import { appStore, useAppStoreSelector } from "../../shared/store/appStore";
+import { saveUiPreferences } from "../../shared/store/uiPreferences";
 import { useI18n } from "../../i18n/store";
 import { Button } from "../../shared/ui/Button";
 import { ConfirmDialog } from "../../shared/ui/ConfirmDialog";
@@ -60,6 +62,17 @@ export function PricingSettingsCard() {
   const models = useAppStoreSelector(state => state.models);
   const plugins = useAppStoreSelector(state => state.plugins);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const shouldExpand = searchParams.get("expand") === "pricing";
+  useEffect(() => {
+    if (!shouldExpand) return;
+    // 深链 `?expand=pricing` 只负责把一次打开意图写进服务端偏好并清掉参数；
+    // 之后卡片完全非受控，首次点击及后续折叠/展开均由 TitledCard 自己维护并持久化。
+    void saveUiPreferences({ disclosure: { "settings-pricing": true } });
+    const next = new URLSearchParams(searchParams);
+    next.delete("expand");
+    setSearchParams(next, { replace: true });
+  }, [shouldExpand, searchParams, setSearchParams]);
   const { locale } = useI18n();
   const currency = currencyOf(locale);
   const unit = currencySymbol(currency);
@@ -117,6 +130,10 @@ export function PricingSettingsCard() {
       else message.error(appStore.getSnapshot().error ?? t("保存失败"));
     } finally { setSaving(false); }
   };
+  const pricedCount = options.filter(option => Boolean(pricing.models[option.value])).length;
+  const pricingDescription = options.length > 0
+    ? t("按模型单价估算用量费用 · 已定价 {priced} / {total} 个模型", { priced: pricedCount, total: options.length })
+    : t("按模型单价估算用量费用");
   const actions = editing ? <div className={styles.actionGroup}>
     <Button size="small" disabled={saving} onClick={() => setEditingKey(null)}>{t("取消")}</Button>
     <Button variant="primary" size="small" disabled={saving || !targetKey} onClick={() => void save()}>{saving ? t("保存中…") : t("保存")}</Button>
@@ -139,7 +156,7 @@ export function PricingSettingsCard() {
     </ConfirmDialog>
     <TitledCard
       title={t("模型定价")}
-      description={t("按模型单价估算用量费用")}
+      description={pricingDescription}
       action={actions}
       actionWhenCollapsed={false}
       collapsible

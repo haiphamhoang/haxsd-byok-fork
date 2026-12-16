@@ -51,6 +51,8 @@ pub struct CallPageQuery {
     pub to_ms: Option<i64>,
     /// 自由搜索：模型、调用 ID、会话 ID、状态。
     pub q: Option<String>,
+    /// 仅返回发生静默降级的本地调用（官方追踪无降级字段）。
+    pub degraded_only: bool,
 }
 
 impl CallPageQuery {
@@ -69,6 +71,9 @@ impl CallPageQuery {
     }
 
     fn includes_official(&self) -> bool {
+        if self.degraded_only {
+            return false;
+        }
         // 官方追踪只属于 Cursor：`route=official&client=devin` 必须是空页，不能回退成全部官方记录。
         if self.route.as_deref() == Some("byok") {
             return false;
@@ -209,10 +214,21 @@ fn push_sources(builder: &mut QueryBuilder<'_, Sqlite>, query: &CallPageQuery) {
     let mut first = true;
     if query.includes_byok() {
         builder.push(llm_projection());
-        if let Some(client) = query.client.as_deref().filter(|value| !value.is_empty()) {
-            builder
-                .push(" WHERE client_source = ")
-                .push_bind(client.to_owned());
+        let client = query.client.as_deref().filter(|value| !value.is_empty());
+        if client.is_some() || query.degraded_only {
+            let mut has_clause = false;
+            if let Some(client) = client {
+                builder
+                    .push(" WHERE client_source = ")
+                    .push_bind(client.to_owned());
+                has_clause = true;
+            }
+            if query.degraded_only {
+                builder.push(if has_clause { " AND (" } else { " WHERE (" });
+                builder.push(
+                    "TRIM(COALESCE(thinking_degraded, '')) <> '' OR effort_fallback_retries > 0 OR max_tokens_fallback <> 0)",
+                );
+            }
         }
         first = false;
     }
@@ -239,12 +255,43 @@ pub(crate) struct CallsWatermark {
     trace_max_rowid: i64,
 }
 
+/// 影响聚合统计结果的筛选条件（排除 `limit`/`offset` 这类纯分页参数）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CallPageFilterKey {
+    client: Option<String>,
+    status: Option<String>,
+    route: Option<String>,
+    model: Option<String>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    /// 归一化后的搜索词（已 trim 并转小写），按实际 SQL 语义比较。
+    search_term: Option<String>,
+    degraded_only: bool,
+}
+
+impl CallPageFilterKey {
+    fn from_query(query: &CallPageQuery) -> Self {
+        Self {
+            client: query.client.clone(),
+            status: query.status.clone(),
+            route: query.route.clone(),
+            model: query.model.clone(),
+            from_ms: query.from_ms,
+            to_ms: query.to_ms,
+            search_term: query.search_term(),
+            degraded_only: query.degraded_only,
+        }
+    }
+}
+
 /// 调用记录页的缓存。任何一次写入都用 [`Self::bump`] 抬高版本号。
 #[derive(Default)]
 pub(crate) struct CallsPageCache {
     revision: AtomicU64,
     /// 模型下拉项：它不受筛选影响，但对两张表的新增/删除敏感。
     models: RwLock<Option<CachedModels>>,
+    /// 聚合统计：同一份数据版本 + 同一组筛选条件（忽略分页参数）时直接复用。
+    summary: RwLock<Option<CachedSummary>>,
     /// 上一页结果：同一个筛选条件 + 同一份数据版本时直接返回，不重算统计。
     page: RwLock<Option<CachedPage>>,
 }
@@ -252,6 +299,12 @@ pub(crate) struct CallsPageCache {
 struct CachedModels {
     watermark: CallsWatermark,
     models: Vec<CallModelOption>,
+}
+
+struct CachedSummary {
+    watermark: CallsWatermark,
+    filter: CallPageFilterKey,
+    summary: CallPageSummary,
 }
 
 struct CachedPage {
@@ -312,6 +365,30 @@ impl Store {
         }
         Ok(models)
     }
+
+    /// 聚合统计缓存：翻页（只改 `limit`/`offset`）不会重算聚合；筛选或数据版本变了才刷新。
+    async fn calls_page_summary_cached(
+        &self,
+        watermark: CallsWatermark,
+        query: &CallPageQuery,
+    ) -> Result<CallPageSummary> {
+        let filter = CallPageFilterKey::from_query(query);
+        if let Some(cached) = self.calls_cache.summary.read().as_ref() {
+            if cached.watermark == watermark && cached.filter == filter {
+                return Ok(cached.summary.clone());
+            }
+        }
+        let summary = self.calls_page_summary(query).await?;
+        // 计算期间又写过：这份结果不对应任何真实版本，不缓存（但仍然可用）。
+        if self.calls_cache.revision.load(Ordering::Acquire) == watermark.revision {
+            *self.calls_cache.summary.write() = Some(CachedSummary {
+                watermark,
+                filter,
+                summary: summary.clone(),
+            });
+        }
+        Ok(summary)
+    }
 }
 
 impl Store {
@@ -340,7 +417,7 @@ impl Store {
             });
         }
         let (summary, models, ids) = tokio::try_join!(
-            self.calls_page_summary(&query),
+            self.calls_page_summary_cached(watermark, &query),
             self.calls_page_models_cached(watermark),
             self.calls_page_ids(&query),
         )?;

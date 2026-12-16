@@ -1,7 +1,7 @@
 // 命令面板的默认列表与调用行文字（17/P3-5、17/P3-6）。
 //
-// P3-5：空查询整体切前 12 条，「页面」7 条 + 「接入模块」3 条就把名额吃满，注释里写着
-// "只给页面、动作和模型"，实际永远列不到模型。
+// P3-5：空查询默认列表要列全除调用记录外的所有命令，包括全部模型和全部系统设置子项，
+// 不能再被固定条数或按组名额截断。
 // P3-6：调用行的 hint 直接印数据库状态（completed），绕开全仓统一的 callStatusLabel。
 
 import assert from "node:assert/strict";
@@ -28,27 +28,55 @@ const palette = async () => {
     navigate: () => {},
     close: () => {},
   });
-  return { commands, ...matches, calls };
+  return { commands, ...matches, calls, commandPaletteCommands };
 };
 
-test("the empty-query list keeps room for every group instead of filling up with pages", async () => {
-  const { commands, emptyQueryMatches, EMPTY_QUERY_LIMIT } = await palette();
+test("the empty-query list shows every non-call command including all models and settings", async () => {
+  const { commands, calls, emptyQueryMatches, commandPaletteCommands } = await palette();
 
   const rows = emptyQueryMatches(commands);
   const groups = new Set(rows.map((command) => command.group));
+  const expected = commands.filter((command) => !command.id.startsWith("call-"));
 
-  assert.ok(rows.length <= EMPTY_QUERY_LIMIT, "不越过总限额");
-  assert.ok(groups.has("模型"), "模型组必须能出现在默认列表里（这正是 P3-5 的毛病）");
+  assert.deepEqual(
+    rows.map((command) => command.id),
+    expected.map((command) => command.id),
+    "默认列表列全非调用命令，不截断",
+  );
+  assert.ok(groups.has("模型"));
+  assert.ok(groups.has("系统设置"));
   assert.ok(groups.has("页面"));
   assert.ok(groups.has("动作"));
-  assert.ok(
-    rows.some((command) => command.id.startsWith("model-")),
-    "至少要有一条模型命令，而不是被页面塞满",
+  assert.equal(
+    rows.filter((command) => command.id.startsWith("settings-")).length,
+    6,
+    "全部系统设置子项都要出现在默认列表里",
   );
   assert.equal(
     rows.some((command) => command.id.startsWith("call-")),
     false,
     "调用记录可能有几百条，默认列表不列",
+  );
+
+  // 模型库有很多模型时也要全部列出。
+  const manyModels = Array.from({ length: 16 }, (_, index) => ({
+    model_hash: `model-${index}`,
+    model_id: `model-id-${index}`,
+    display_name: `Model ${index}`,
+    base_url: "https://api.example.com",
+  }));
+  const rich = emptyQueryMatches(commandPaletteCommands({
+    calls,
+    models: manyModels,
+    locale: "zh-CN",
+    theme: "midnight",
+    navigate: () => {},
+    close: () => {},
+  }));
+  assert.equal(
+    rich.filter((command) => command.id.startsWith("model-")).length,
+    16,
+    "16 个模型命令全部出现在默认列表",
   );
 
   // 渲染按相邻项合并分组标题：同一个组必须连着出现。
@@ -80,4 +108,26 @@ test("the call row shows the shared status label, not the database value", async
   assert.doesNotMatch(completed.hint, /completed/, "中文界面上不该出现数据库里的英文状态");
   assert.match(failed.hint, new RegExp(callStatusLabel("failed")));
   assert.doesNotMatch(failed.hint, /· failed$/);
+});
+
+test("visual grouping flattens cross-group matches in display order with contiguous indices", async () => {
+  const { commands, paletteMatches, groupPaletteMatches } = await palette();
+
+  assert.ok(commands.length >= 4, "need commands to construct a cross-group list");
+  // 构造含多个分组的混合列表，确认同组连续且 ordered 与 DOM 视觉顺序一致。
+  const mixed = [
+    { ...commands[0], id: "a1", group: "页面", label: "页面 A" },
+    { ...commands[0], id: "b1", group: "模型", label: "模型 B" },
+    { ...commands[0], id: "a2", group: "页面", label: "页面 A2" },
+    { ...commands[0], id: "c1", group: "系统设置", label: "设置 C" },
+  ];
+  const { groups, ordered } = groupPaletteMatches(mixed);
+  assert.deepEqual(groups.map((section) => section.group), ["页面", "模型", "系统设置"]);
+  assert.deepEqual(ordered.map((command) => command.id), ["a1", "a2", "b1", "c1"]);
+  const flattenedFromGroups = groups.flatMap((section) => section.items.map(({ command, index }) => ({ id: command.id, index })));
+  assert.deepEqual(
+    flattenedFromGroups,
+    ordered.map((command, index) => ({ id: command.id, index })),
+    "ordered index matches visual DOM order",
+  );
 });

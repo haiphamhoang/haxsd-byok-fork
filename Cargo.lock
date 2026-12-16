@@ -2565,12 +2565,15 @@ dependencies = [
 
 [[package]]
 name = "haxsd-byok-desktop"
-version = "1.9.7"
+version = "1.9.10"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "cursor-server",
  "libc",
  "mimalloc",
+ "minisign-verify",
+ "reqwest 0.12.28",
  "rfd",
  "serde",
  "serde_json",
@@ -2582,6 +2585,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

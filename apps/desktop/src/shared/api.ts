@@ -587,6 +587,8 @@ export interface DesktopUiPreferences {
   devin_install_root?: string | null;
   /** 折叠状态：卡片键 → 是否展开。 */
   disclosure?: Record<string, boolean> | null;
+  /** 顶栏「接入」与切换栏里显示的接入客户端 ID 列表；null / 缺席时使用默认集合。 */
+  visible_harness_clients?: string[] | null;
 }
 
 export interface DesktopSettings extends DesktopUiPreferences {
@@ -946,6 +948,30 @@ export interface LlmCall {
   detailed: boolean;
   /** `chat` 或 `compaction-summary`：摘要调用在列表里要能区分出来。 */
   purpose: string;
+  thinking_chars?: number;
+  effort_fallback_retries?: number;
+  thinking_degraded?: string | null;
+  max_tokens_fallback?: boolean;
+}
+
+export interface CapabilityCheck {
+  id: string;
+  status: "pass" | "warn" | "fail" | "skipped" | string;
+  summary: string;
+  code?: string | null;
+  meta?: Record<string, unknown> | null;
+  detail: string | null;
+  duration_ms: number;
+}
+
+export interface ModelCapabilityProbeResult {
+  model_hash: string;
+  model_id: string;
+  provider_type: string;
+  duration_ms: number;
+  effective_max_output_tokens: number | null;
+  max_output_fallback: boolean;
+  checks: CapabilityCheck[];
 }
 
 /** 一次已提交的上下文压缩：压掉多少条、摘要多长、归档在哪。 */
@@ -1015,6 +1041,7 @@ export interface CallPageQuery {
   from_ms?: number;
   to_ms?: number;
   q?: string;
+  degraded_only?: boolean;
 }
 
 /** 全匹配集的统计：翻到第几页，这几个数字都是同一份口径。 */
@@ -1085,15 +1112,34 @@ export class RequestTimeoutError extends Error {
  * 处理（见调用页的搜索、模型库的筛选）。控制台信息只给开发者看，不参与翻译。
  */
 function normalizeLlmCall(call: LlmCall): LlmCall {
-  if (typeof call.context_input_tokens === "number") {
-    return call;
+  let next = call;
+  if (typeof next.context_input_tokens !== "number") {
+    const usageContext = next.usage && typeof next.usage.context_input_tokens === "number"
+      ? next.usage.context_input_tokens
+      : null;
+    if (usageContext !== null) {
+      next = { ...next, context_input_tokens: usageContext };
+    }
   }
-  const usageContext = call.usage && typeof call.usage.context_input_tokens === "number"
-    ? call.usage.context_input_tokens
-    : null;
-  return usageContext === null
-    ? call
-    : { ...call, context_input_tokens: usageContext };
+  const thinkingChars = typeof next.thinking_chars === "number" && Number.isFinite(next.thinking_chars) ? next.thinking_chars : 0;
+  const effortFallbackRetries = typeof next.effort_fallback_retries === "number" && Number.isFinite(next.effort_fallback_retries) ? next.effort_fallback_retries : 0;
+  const thinkingDegraded = typeof next.thinking_degraded === "string" ? next.thinking_degraded : null;
+  const maxTokensFallback = Boolean(next.max_tokens_fallback);
+  if (
+    next.thinking_chars !== thinkingChars
+    || next.effort_fallback_retries !== effortFallbackRetries
+    || next.thinking_degraded !== thinkingDegraded
+    || next.max_tokens_fallback !== maxTokensFallback
+  ) {
+    next = {
+      ...next,
+      thinking_chars: thinkingChars,
+      effort_fallback_retries: effortFallbackRetries,
+      thinking_degraded: thinkingDegraded,
+      max_tokens_fallback: maxTokensFallback,
+    };
+  }
+  return next;
 }
 
 function usableRows<T>(payload: unknown, identityField: string, label: string, requiredArrays: readonly string[] = []): T[] {
@@ -1588,6 +1634,9 @@ export interface AntigravityStatus {
   enabled: boolean;
   port: number;
   listening: boolean;
+  hubRunning?: boolean;
+  hubConnected?: boolean;
+  lastHubSeenAtMs?: number | null;
   error: string | null;
   hubExe: string | null;
   models: AntigravityModelStatus[];
@@ -1631,6 +1680,9 @@ function usableAntigravityStatus(payload: unknown): AntigravityStatus {
     || typeof status.port !== "number" || !Number.isInteger(status.port) || status.port < 0
     || (status.error !== null && typeof status.error !== "string")
     || (status.hubExe !== null && typeof status.hubExe !== "string")
+    || (status.hubRunning !== undefined && typeof status.hubRunning !== "boolean")
+    || (status.hubConnected !== undefined && typeof status.hubConnected !== "boolean")
+    || (status.lastHubSeenAtMs !== undefined && status.lastHubSeenAtMs !== null && typeof status.lastHubSeenAtMs !== "number")
     || !Array.isArray(status.models)
     || status.models.some(invalidModel)
   ) {
@@ -1665,7 +1717,7 @@ export const api = {
   appInfo: () => request<AppInfo>("/app-info"),
   antigravityStatus: (signal?: AbortSignal) => request<unknown>("/antigravity", { signal }).then(usableAntigravityStatus),
   setAntigravity: (settings: AntigravitySettingsInput) => request<unknown>("/antigravity", { method: "PUT", body: JSON.stringify(settings) }).then(usableAntigravityStatus),
-  launchAntigravity: () => request<unknown>("/antigravity/launch", { method: "POST" }).then(usableAntigravityStatus),
+  launchAntigravity: (options?: { forceRestart?: boolean }) => request<unknown>("/antigravity/launch", { method: "POST", body: options ? JSON.stringify(options) : undefined }).then(usableAntigravityStatus),
   models: (signal?: AbortSignal) => request<unknown>("/models", { signal }).then(rows => usableRows<Model>(rows, "model_hash", "模型列表")),
   createModels: (models: ModelInput[]) => request<unknown>("/models", { method: "POST", body: JSON.stringify({ models }) }).then(rows => usableRows<Model>(rows, "model_hash", "模型库")),
   duplicateModel: (hash: string, displayName: string) => request<unknown>(`/models/${encodeURIComponent(hash)}/duplicate`, { method: "POST", body: JSON.stringify({ display_name: displayName }) }).then(row => requireRow<Model>(row, "model_hash", "复制模型")),
@@ -1677,6 +1729,7 @@ export const api = {
   deleteModel: (hash: string) => request<void>(`/models/${hash}`, { method: "DELETE" }),
   // 连通性测试可能跑几十秒，关掉默认超时，沿用调用方传进来的取消信号。
   testModel: (hash: string, testId: string, signal?: AbortSignal) => request<ModelConnectivityResult>(`/models/${encodeURIComponent(hash)}/test/${encodeURIComponent(testId)}`, { method: "POST", signal, timeoutMs: null }),
+  probeModel: (hash: string, testId: string, signal?: AbortSignal) => request<ModelCapabilityProbeResult>(`/models/${encodeURIComponent(hash)}/probe/${encodeURIComponent(testId)}`, { method: "POST", signal, timeoutMs: null }),
   cancelModelTest: (hash: string, testId: string) => request<void>(`/models/${encodeURIComponent(hash)}/test/${encodeURIComponent(testId)}`, { method: "DELETE" }),
   overview: (filter?: { startMs: number; endMs: number; modelHashes?: string[]; clientSource?: string; bucketMs?: number }, signal?: AbortSignal) => {
     const params = new URLSearchParams();
@@ -1800,7 +1853,7 @@ export const api = {
   callsPage: (query: CallPageQuery, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(query)) {
-      if (typeof value === "undefined" || value === "") continue;
+      if (typeof value === "undefined" || value === "" || value === false) continue;
       params.set(key, String(value));
     }
     const search = params.toString();

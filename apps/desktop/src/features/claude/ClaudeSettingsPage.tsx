@@ -46,6 +46,7 @@ export function ClaudeSettingsPage() {
   const [error, setError] = useState<{ scope: ErrorScope; cause: unknown } | null>(null);
   const [busy, setBusy] = useState<Busy | null>(null);
   const [confirmForce, setConfirmForce] = useState(false);
+  const [confirmUndo, setConfirmUndo] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const desktopInitialized = useRef(false);
   const message = useMessage();
@@ -213,7 +214,7 @@ export function ClaudeSettingsPage() {
 
   const pageActions = <>
     {claudeTakeover?.desktop.state === "conflict" && <Button size="small" disabled={busy !== null || claudeTakeover.desktop.running} onClick={() => setConfirmForce(true)}>{t("强制接管")}</Button>}
-    {gate.undo && <Button size="small" disabled={busy !== null} onClick={undoDesktop}>{t("撤销接管")}</Button>}
+    {gate.undo && <Button size="small" disabled={busy !== null} onClick={() => setConfirmUndo(true)}>{t("撤销接管")}</Button>}
     <Button size="small" variant="primary" disabled={primaryAction.disabled} onClick={primaryAction.run}>{primaryAction.label}</Button>
   </>;
 
@@ -221,6 +222,7 @@ export function ClaudeSettingsPage() {
     <Card as="section">
       <StatusHero
         connected={view.state === "taken-over"}
+        tone={view.tone === "bad" ? "bad" : view.tone === "warn" ? "warn" : view.state === "taken-over" ? "ok" : "idle"}
         title={view.label}
         description={!claudeStatus
           ? t("正在读取网关状态…")
@@ -242,7 +244,7 @@ export function ClaudeSettingsPage() {
             key: "gateway",
             label: t("本机网关"),
             detail: claudeStatus?.listening ? t("运行中") : claudeStatus?.enabled ? t("未监听") : t("未启用"),
-            state: claudeStatus?.listening ? "up" : "down",
+            state: claudeStatus?.listening ? "up" : claudeStatus?.enabled ? "down" : "unknown",
           },
           {
             key: "models",
@@ -290,9 +292,31 @@ export function ClaudeSettingsPage() {
       </div>
     </ClaudeGatewayCard>
     <HarnessCapabilities client="claude" collapsible />
+    {(dirty || desktopModelsDirty) && <Card className={styles.saveBar}>
+      <span>{t("有未保存的改动")}</span>
+      <div className={styles.saveBarActions}>
+        <Button size="small" disabled={busy !== null} onClick={() => { if (saved) setDraft(saved); setDesktopModels(appliedDesktopModels); }}>{t("放弃改动")}</Button>
+        {desktopModelsDirty
+          ? <Button size="small" variant="primary" disabled={busy !== null || desktopModels.length === 0} onClick={applyDesktop}>{view.state === "taken-over" ? t("重新应用") : t("应用到 Claude")}</Button>
+          : <Button size="small" variant="primary" disabled={busy !== null} onClick={() => void save()}>{t("保存")}</Button>}
+      </div>
+    </Card>}
   </div>;
 
-  return <>    <ConfirmDialog
+  return <>
+    <ConfirmDialog
+      open={confirmUndo}
+      destructive
+      title={t("撤销 Claude 接管？")}
+      cancelLabel={t("取消")}
+      confirmLabel={t("撤销接管")}
+      busy={busy !== null}
+      onCancel={() => setConfirmUndo(false)}
+      onConfirm={() => { setConfirmUndo(false); undoDesktop(); }}
+    >
+      <p>{t("撤销会移除本应用写入的 Claude Desktop profile 与 configLibrary 条目，并尽量还原原配置；你之后改过的内容会保留并报告。")}</p>
+    </ConfirmDialog>
+    <ConfirmDialog
       open={confirmForce}
       destructive
       title={t("强制接管 Claude？")}

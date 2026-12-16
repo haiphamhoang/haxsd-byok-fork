@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
+import { useKeepAliveContext } from "keepalive-for-react";
+import { useLocation } from "react-router-dom";
 import { api, ServiceUnreachableError, type CallPage } from "../../shared/api";
 import { CallTable } from "./CallTable";
 import { PageActions } from "../../shell/PageActions";
 import { PageContent } from "../../shell/layout/PageContent";
 import { appStore, useAppStoreSelector } from "../../shared/store/appStore";
 import { ConfirmDialog } from "../../shared/ui/ConfirmDialog";
+import { Button } from "../../shared/ui/Button";
 import { Icon } from "../../shared/ui/Icon";
 import { message } from "../../shared/ui/message";
 import { alertCircleIcon, refreshIcon, trashIcon } from "../../shared/ui/icons";
@@ -58,7 +61,11 @@ export function CallsPage() {
   // 拉取失败（非断连）时不能默默保留旧数据：页面看起来是实时的，其实早就停在几分钟前。
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retrySeq, setRetrySeq] = useState(0);
+  const [degradedOnly, setDegradedOnly] = useState(false);
   const loadErrorActiveRef = useRef(false);
+  const { active } = useKeepAliveContext();
+  const location = useLocation();
+  const pageActive = active && location.pathname === "/calls";
   const refreshSeq = useAppStoreSelector((state) => state.refreshSeq);
   const requestRef = useRef<AbortController | null>(null);
 
@@ -79,16 +86,20 @@ export function CallsPage() {
   // 筛选条件或每页条数变了就回到第一页：停在第 7 页却只剩 1 页结果，会是一片空白。
   useEffect(() => {
     setPage(1);
-  }, [client, status, route, model, debouncedSearch, pageSize]);
+  }, [client, status, route, model, debouncedSearch, degradedOnly, pageSize]);
 
-  const finishClear = () => {
+  const clearFilters = () => {
     setSearch("");
     setDebouncedSearch("");
     setStatus("all");
     setRoute("all");
     setModel("all");
     setClient("all");
+    setDegradedOnly(false);
     setPage(1);
+  };
+  const finishClear = () => {
+    clearFilters();
     void appStore.refresh();
   };
 
@@ -142,6 +153,11 @@ export function CallsPage() {
   useEffect(() => {
     let disposed = false;
     let timer: number | null = null;
+    // 页面被 keepalive 缓存而处于后台时不再轮询，也不能继续占用上一次的请求。
+    if (!pageActive) {
+      requestRef.current?.abort();
+      return () => { requestRef.current?.abort(); };
+    }
 
     const load = () => {
       if (disposed || document.visibilityState !== "visible") return;
@@ -157,6 +173,7 @@ export function CallsPage() {
         route: route === "all" ? undefined : route,
         model: model === "all" ? undefined : model,
         q: debouncedSearch || undefined,
+        degraded_only: degradedOnly || undefined,
       }, controller.signal).then((data) => {
         if (disposed || controller.signal.aborted) return;
         setPageData(data);
@@ -200,13 +217,14 @@ export function CallsPage() {
       window.removeEventListener("focus", load);
       document.removeEventListener("visibilitychange", load);
     };
-  }, [client, status, route, model, debouncedSearch, page, pageSize, refreshSeq, retrySeq]);
+  }, [client, status, route, model, debouncedSearch, degradedOnly, page, pageSize, refreshSeq, retrySeq, pageActive]);
 
   const hasActiveFilter = client !== "all"
     || status !== "all"
     || route !== "all"
     || model !== "all"
-    || debouncedSearch.length > 0;
+    || debouncedSearch.length > 0
+    || degradedOnly;
   const items = pageData?.items ?? [];
   const summary = pageData?.summary ?? null;
   const successRate = summary === null || summary.calls === 0 ? null : summary.completed / summary.calls;
@@ -266,6 +284,13 @@ export function CallsPage() {
         options={[{ value: "all", label: t("全部模型") }, ...modelOptions]}
         onChange={setModel}
       /></div>}
+      <Button
+        size="small"
+        variant={degradedOnly ? "primary" : "secondary"}
+        aria-pressed={degradedOnly}
+        onClick={() => setDegradedOnly((value) => !value)}
+      >{t("仅看已降级")}</Button>
+      {hasActiveFilter && <Button size="small" variant="ghost" onClick={clearFilters}>{t("清除筛选")}</Button>}
       <span className={toolbar.spacer} />
       <span className={toolbar.count}>
         {pageData === null ? "-" : t("共 {count} 条", { count: pageData.total })}
@@ -294,6 +319,7 @@ export function CallsPage() {
           calls={items}
           noCallsYet={!hasActiveFilter && pageData !== null && pageData.total === 0}
           onDetails={(call) => void appStore.openCallDetails(call.call_id)}
+          onClearFilters={clearFilters}
           pagination={{
             page,
             pageSize,

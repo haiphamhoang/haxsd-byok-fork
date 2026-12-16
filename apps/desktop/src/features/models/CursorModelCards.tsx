@@ -30,6 +30,7 @@ type CursorModelCardsProps = {
   testingModelHashes: Set<string>;
   testResults: Map<string, CursorModelTestState>;
   onTest: (model: Model) => void;
+  onProbe: (model: Model) => void;
   onEdit: (model: Model) => void;
   onDuplicate: (model: Model) => void;
   onDelete: (model: Model) => void;
@@ -60,12 +61,12 @@ export function CursorModelCards(props: CursorModelCardsProps) {
   const builtins = props.grouping === "flat"
     ? <ModelGrid {...props} sortable={props.allowReorder} />
     : <div className={styles.modelGroups}>
-      {cursorModelGroups(props.models, props.grouping).map((group) => <CollapsibleGroup
+      {cursorModelGroups(props.models, props.grouping).map((group, index) => <CollapsibleGroup
         key={group.key}
         label={group.label}
         icon={group.icon}
         count={group.models.length}
-        defaultOpen={false}
+        defaultOpen={index === 0}
         forceOpen={props.searchActive}
         onSettings={props.grouping === "provider" ? () => props.onGroupSettings(group) : undefined}
       >
@@ -76,6 +77,7 @@ export function CursorModelCards(props: CursorModelCardsProps) {
           testing={props.testingModelHashes.has(model.model_hash)}
           result={props.testResults.get(model.model_hash)}
           onTest={() => props.onTest(model)}
+          onProbe={() => props.onProbe(model)}
           onEdit={() => props.onEdit(model)}
           onDuplicate={() => props.onDuplicate(model)}
           onDelete={() => props.onDelete(model)}
@@ -152,12 +154,13 @@ function CollapsibleGroup({ label, icon, iconSrc, count, defaultOpen = true, for
   </Card>;
 }
 
-function ModelListRow({ model, disabled, testing, result, onTest, onEdit, onDuplicate, onDelete }: {
+function ModelListRow({ model, disabled, testing, result, onTest, onProbe, onEdit, onDuplicate, onDelete }: {
   model: Model;
   disabled: boolean;
   testing: boolean;
   result: CursorModelTestState | undefined;
   onTest: () => void;
+  onProbe: () => void;
   onEdit: () => void;
   onDuplicate: () => void;
   onDelete: () => void;
@@ -175,7 +178,8 @@ function ModelListRow({ model, disabled, testing, result, onTest, onEdit, onDupl
       <button type="button" className={styles.testButton} disabled={disabled && !testing} onClick={onTest}>
         <Icon icon={playIcon} size="1em" />{testing ? t("取消测试") : t("测试")}
       </button>
-      <ActionMenu label={t("更多")} disabled={disabled} items={rowActions({ onEdit, onDuplicate, onDelete })} />
+      <button type="button" className={styles.secondaryAction} disabled={disabled} onClick={onEdit}>{t("编辑")}</button>
+      <ActionMenu label={t("更多")} disabled={disabled} items={rowActions({ onProbe, onEdit, onDuplicate, onDelete })} />
     </div>
   </div>;
 }
@@ -207,12 +211,14 @@ function PluginModelRow({ model, disabled, testing, result, onTest, onSettings }
   </div>;
 }
 
-function rowActions({ onEdit, onDuplicate, onDelete }: {
+function rowActions({ onProbe, onEdit, onDuplicate, onDelete }: {
+  onProbe: () => void;
   onEdit: () => void;
   onDuplicate: () => void;
   onDelete: () => void;
 }): ActionMenuItem[] {
   return [
+    { id: "probe", label: t("能力体检"), onSelect: onProbe },
     { id: "edit", label: t("编辑"), onSelect: onEdit },
     { id: "duplicate", label: t("复制"), onSelect: onDuplicate },
     { id: "delete", label: t("删除"), onSelect: onDelete },
@@ -230,6 +236,7 @@ function ModelGrid({
   testingModelHashes,
   testResults,
   onTest,
+  onProbe,
   onEdit,
   onDuplicate,
   onDelete,
@@ -300,6 +307,7 @@ function ModelGrid({
               <span className={styles.modelCardModelId} title={model.model_id}>{model.model_id}</span>
             </div>
             <ActionMenu icon={dotsIcon} quiet label={t("更多")} disabled={disabled} items={rowActions({
+              onProbe: () => onProbe(model),
               onEdit: () => onEdit(model),
               onDuplicate: () => onDuplicate(model),
               onDelete: () => onDelete(model),
@@ -321,6 +329,7 @@ function ModelGrid({
               <Icon icon={playIcon} size="1em" />{testing ? t("取消测试") : t("测试")}
             </button>
             <button type="button" className={styles.secondaryAction} disabled={disabled} onClick={() => onEdit(model)}>{t("编辑")}</button>
+            <button type="button" className={styles.secondaryAction} disabled={disabled} onClick={() => onProbe(model)}>{t("体检")}</button>
             {model.group_name && <span className={styles.groupTag} title={t("分组名称")}>{model.group_name}</span>}
           </div>
         </div>

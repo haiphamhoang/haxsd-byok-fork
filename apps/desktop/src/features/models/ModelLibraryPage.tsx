@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { api, configuredPluginModels, type Model, type ModelInput } from "../../shared/api";
 import { clientErrorText } from "../harness/harnessErrorText";
 import { CursorModelCards, cursorModelGroups, type CursorModelGroup, type CursorModelGrouping } from "./CursorModelCards";
 import { CursorModelEditor, emptyCursorModelDraft, type CursorModelDraft } from "./CursorModelEditor";
 import { CursorModelTestResult, type CursorModelTestState } from "./CursorModelTestResult";
+import { ModelCapabilityProbeModal, type CapabilityProbeState } from "./ModelCapabilityProbeModal";
 import { classifyModelTestFailure } from "./modelTestOutcome";
 import { LegacyModelImport } from "./LegacyModelImport";
 import { modelLibraryFacts } from "./modelLibraryFacts";
@@ -58,12 +59,25 @@ export function ModelLibraryPage() {
   const [batchTesting, setBatchTesting] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [grouping, setGrouping] = useState<CursorModelGrouping>("flat");
-  const [search, setSearch] = useState("");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const querySearch = searchParams.get("q") ?? "";
+  const [search, setSearch] = useState(querySearch);
+  const updateSearch = useCallback((next: string) => {
+    setSearch(next);
+    if (searchParams.has("q")) {
+      const params = new URLSearchParams(searchParams);
+      params.delete("q");
+      setSearchParams(params, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
   const [settingsGroup, setSettingsGroup] = useState<CursorModelGroup | null>(null);
   const [groupNameDraft, setGroupNameDraft] = useState("");
   const [groupBaseUrlDraft, setGroupBaseUrlDraft] = useState("");
   const [groupApiKeyDraft, setGroupApiKeyDraft] = useState("");
   const [groupSettingsBusy, setGroupSettingsBusy] = useState(false);
+  const [probeTarget, setProbeTarget] = useState<{ model_hash: string; display_name: string } | null>(null);
+  const [probeState, setProbeState] = useState<CapabilityProbeState>({ status: "loading" });
+  const activeProbe = useRef<{ modelHash: string; testId: string; controller: AbortController } | null>(null);
   const activeModelTests = useRef(new Map<string, { testId: string; controller: AbortController; cancelling: boolean }>());
   /** 正在跑的批量测试：取消时先置 `cancelled`，worker 据此不再派发新目标。 */
   const batchRun = useRef<{ cancelled: boolean } | null>(null);
@@ -112,10 +126,23 @@ export function ModelLibraryPage() {
   });
 
   useEffect(() => {
+    setSearch(querySearch);
+  }, [querySearch]);
+
+  useEffect(() => {
     if ((grouping === "provider" && !canGroupByProvider) || (grouping === "type" && !canGroupByType)) {
       setGrouping("flat");
     }
   }, [canGroupByProvider, canGroupByType, grouping]);
+
+  useEffect(() => () => {
+    const active = activeProbe.current;
+    if (active) {
+      active.controller.abort();
+      void api.cancelModelTest(active.modelHash, active.testId).catch(() => undefined);
+      activeProbe.current = null;
+    }
+  }, []);
 
   const openNew = () => {
     const next = emptyCursorModelDraft();
@@ -312,6 +339,61 @@ export function ModelLibraryPage() {
       });
     }
   };
+  const runProbe = async (target: { model_hash: string; display_name: string }) => {
+    const previous = activeProbe.current;
+    if (previous) {
+      previous.controller.abort();
+      void api.cancelModelTest(previous.modelHash, previous.testId).catch(() => undefined);
+    }
+    const active = { modelHash: target.model_hash, testId: crypto.randomUUID(), controller: new AbortController() };
+    activeProbe.current = active;
+    setProbeState({ status: "loading" });
+    try {
+      const result = await api.probeModel(target.model_hash, active.testId, active.controller.signal);
+      if (activeProbe.current !== active) return;
+      setProbeState({ status: "success", result });
+    } catch (cause) {
+      if (activeProbe.current !== active) return;
+      const text = errorText(cause);
+      const lower = text.toLowerCase();
+      if (
+        active.controller.signal.aborted
+        || lower.includes("run was cancelled")
+        || lower.includes("byok-cancelled")
+        || lower.includes("model capability probe timed out")
+        || lower.includes("capability probe timed out")
+      ) {
+        setProbeState({ status: "cancelled" });
+        return;
+      }
+      setProbeState({ status: "error", error: text });
+    } finally {
+      if (activeProbe.current === active) activeProbe.current = null;
+    }
+  };
+  const openProbe = (model: Model) => {
+    const target = { model_hash: model.model_hash, display_name: model.display_name };
+    setProbeTarget(target);
+    void runProbe(target);
+  };
+  const cancelProbe = () => {
+    const active = activeProbe.current;
+    if (!active) return;
+    activeProbe.current = null;
+    active.controller.abort();
+    setProbeState({ status: "cancelled" });
+    void api.cancelModelTest(active.modelHash, active.testId).catch(() => undefined);
+  };
+  const closeProbe = () => {
+    const active = activeProbe.current;
+    if (active) {
+      activeProbe.current = null;
+      active.controller.abort();
+      void api.cancelModelTest(active.modelHash, active.testId).catch(() => undefined);
+    }
+    setProbeTarget(null);
+  };
+
   const saveAndTest = async () => {
     setSavingAndTesting(true);
     let saved: Model | null = null;
@@ -440,13 +522,13 @@ export function ModelLibraryPage() {
         icon={providerIcon}
         title={t("没有匹配的模型")}
         description={t("换个关键词，或清除搜索框。")}
-        actions={<button type="button" className={controls.secondary} onClick={() => setSearch("")}>{t("清除筛选")}</button>}
+        actions={<button type="button" className={controls.secondary} onClick={() => updateSearch("")}>{t("清除筛选")}</button>}
       />
       : models.length === 0 && pluginModels.length === 0
         ? <EmptyState
           icon={providerIcon}
           title={t("模型库还是空的")}
-          description={t("添加一个模型后，Grok Build、Devin、Codex 和 Claude 都能用它；也可以从本机旧版配置里导入。")}
+          description={t("添加一个模型后，Grok Build、Devin、Codex、Claude 和 Antigravity 都能用它；也可以从本机旧版配置里导入。")}
           steps={[
             { title: t("填服务器地址与 API Key"), detail: t("任何 OpenAI 兼容或 Anthropic 兼容的接口都可以。") },
             { title: t("点「发现模型」拉取模型 ID"), detail: t("也可以手动填写模型 ID。") },
@@ -467,6 +549,7 @@ export function ModelLibraryPage() {
           testingModelHashes={testingModelHashes}
           testResults={modelTestResults}
           onTest={(model) => void testModel(model)}
+          onProbe={openProbe}
           onEdit={openEdit}
           onDuplicate={(model) => void duplicateModel(model)}
           onDelete={setDeleting}
@@ -477,11 +560,26 @@ export function ModelLibraryPage() {
         />;
 
     const content = <div className={styles.page}>
+      {/* 统计条只放有信息量的数字：哪些该出现由 modelLibraryFacts 决定，
+          否则「插件模型 0、测试通过 0、测试失败 0」三个 0 只是噪音。 */}
+      {facts.length > 0 && <Card className={styles.summary}>
+        <div className={`${toolbar.facts} ${styles.facts}`}>
+          {facts.map((kind) => kind === "models"
+            ? <Fact key={kind} label={t("模型")} value={String(models.length)} />
+            : kind === "providers"
+              ? <Fact key={kind} label={t("供应商")} value={String(providerGroups.length)} />
+              : kind === "pluginModels"
+                ? <Fact key={kind} label={t("插件模型")} value={String(pluginModels.length)} />
+                : kind === "testsPassed"
+                  ? <Fact key={kind} label={t("测试通过")} value={String(testedOk)} tone={testedOk > 0 ? "ok" : "none"} />
+                  : <Fact key={kind} label={t("测试失败")} value={String(testedFailed)} tone={testedFailed > 0 ? "bad" : "none"} />)}
+        </div>
+      </Card>}
       <Card className={styles.modelToolbar}>
         <SearchInput
           className={styles.modelSearch}
           value={search}
-          onValueChange={setSearch}
+          onValueChange={updateSearch}
           ariaLabel={t("搜索模型")}
           placeholder={t("搜模型名称、ID 或地址…")}
         />
@@ -510,19 +608,6 @@ export function ModelLibraryPage() {
             : t("一键测试")}
         </button>
       </Card>
-      {/* 统计条只放有信息量的数字：哪些该出现由 modelLibraryFacts 决定，
-          否则「插件模型 0、测试通过 0、测试失败 0」三个 0 只是噪音。 */}
-      {facts.length > 0 && <div className={`${toolbar.facts} ${styles.facts}`}>
-        {facts.map((kind) => kind === "models"
-          ? <Fact key={kind} label={t("模型")} value={String(models.length)} />
-          : kind === "providers"
-            ? <Fact key={kind} label={t("供应商")} value={String(providerGroups.length)} />
-            : kind === "pluginModels"
-              ? <Fact key={kind} label={t("插件模型")} value={String(pluginModels.length)} />
-              : kind === "testsPassed"
-                ? <Fact key={kind} label={t("测试通过")} value={String(testedOk)} tone={testedOk > 0 ? "ok" : "none"} />
-                : <Fact key={kind} label={t("测试失败")} value={String(testedFailed)} tone={testedFailed > 0 ? "bad" : "none"} />)}
-      </div>}
       {list}
     </div>;
 
@@ -577,7 +662,15 @@ export function ModelLibraryPage() {
           void appStore.deleteModel(deletedHash);
         }
         setDeleting(null);
-      }}><p>{t("确定删除这个模型吗？")}</p></ConfirmDialog>
+      }}><p>{t("确定删除模型「{name}」吗？", { name: deleting?.display_name ?? "" })}</p></ConfirmDialog>
+      <ModelCapabilityProbeModal
+        open={probeTarget !== null}
+        modelName={probeTarget?.display_name ?? ""}
+        state={probeState}
+        onRetry={() => { if (probeTarget) void runProbe(probeTarget); }}
+        onCancel={cancelProbe}
+        onClose={closeProbe}
+      />
     </>;
   }}</LegacyModelImport>;
 }

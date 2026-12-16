@@ -3,7 +3,7 @@
 /* Four groups of facts, sized so a group never wraps a value. */
 .facts {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: var(--oa-space-4);
 }
 
@@ -30,7 +30,7 @@
   div {
     min-width: 0;
     display: grid;
-    grid-template-columns: 108px minmax(0, 1fr);
+    grid-template-columns: 92px minmax(0, 1fr);
     gap: var(--oa-space-2);
     align-items: baseline;
   }
@@ -112,4 +112,29 @@
   color: var(--oa-bad);
   font-size: type.$font-size-xs;
   overflow-wrap: anywhere;
+}
+
+.degradationGroup {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 4px;
+  padding: var(--oa-space-2) var(--oa-space-3);
+  border: 1px solid color-mix(in srgb, var(--oa-warn, #d97706) 45%, transparent);
+  border-radius: var(--oa-radius-sm);
+  background: color-mix(in srgb, var(--oa-warn, #d97706) 10%, transparent);
+}
+
+.degradationTitle {
+  color: var(--oa-warn, #d97706);
+  font-size: type.$font-size-3xs;
+  font-weight: type.$font-weight-semibold;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.degradationList {
+  margin: 0;
+  padding-left: 1.2em;
+  font-size: type.$font-size-xs;
+  line-height: type.$line-height-snug;
 }

@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  api,
   type PluginRuntimePhase,
   type PluginRuntimeStatus,
 } from "../../shared/api";
@@ -16,10 +15,8 @@ import { ServiceOfflineState } from "../../shared/ui/ServiceOfflineState";
 import { StatusPill, type StatusTone } from "../../shared/ui/StatusPill";
 import { alertCircleIcon, puzzleIcon } from "../../shared/ui/icons";
 import { PluginAddPanel, PluginSettingsPanel } from "./PluginResourcePanels";
-import { AntigravityPanel, selectedModelCount } from "./AntigravityPanel";
 import { IntegrationCard } from "./integrations/IntegrationCard";
 import { ProviderPluginCard } from "./providers/ProviderPluginCard";
-import type { IntegrationHostState } from "./integrationPill";
 import {
   accountConfiguredCount,
   accountModelTotal,
@@ -37,7 +34,6 @@ export function PluginManagementPage() {
   const [starting, setStarting] = useState(false);
   const [selected, setSelected] = useState<{ pluginId: string; mode: PluginDialogMode } | null>(null);
   const [search, setSearch] = useState("");
-  const [integrationHost, setIntegrationHost] = useState<IntegrationHostState | null>(null);
   const cancelRequested = useRef(false);
   const selectedPlugin = selected ? plugins.find((plugin) => plugin.id === selected.pluginId) ?? null : null;
 
@@ -101,32 +97,6 @@ export function PluginManagementPage() {
     [sections.integrations, query, locale],
   );
   const ready = pluginRuntime?.state === "ready";
-  const hasAntigravity = sections.integrations.some((plugin) =>
-    (plugin.integrations ?? []).some((integration) => integration.id === "antigravity"));
-
-  useEffect(() => {
-    // 集成插件的卡片状态来自宿主，而不是“插件声明了集成”：网关开关/监听与模型数。
-    // 目前只有 Antigravity 提供宿主状态；其他扩展先显示“状态待确认”，等通用集成状态契约出现再接。
-    // 弹窗打开时跳过；关闭后重新读一次，把面板里刚做过的操作反映到卡片上。
-    if (!ready || !hasAntigravity || selected !== null) return;
-    let cancelled = false;
-    void api.antigravityStatus()
-      .then((status) => {
-        if (cancelled) return;
-        setIntegrationHost({
-          enabled: status.enabled,
-          listening: status.listening,
-          hubApplied: status.listening,
-          port: status.port,
-          models: selectedModelCount(status.models),
-          error: status.error,
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setIntegrationHost(null);
-      });
-    return () => { cancelled = true; };
-  }, [ready, hasAntigravity, selected]);
 
   const runtimeTone: StatusTone = !pluginRuntime
     ? "idle"
@@ -172,7 +142,9 @@ export function PluginManagementPage() {
                 tone={configuredAccounts > 0 ? "ok" : "none"}
               />
               <Fact label={t("账号模型")} value={String(accountModelTotal(sections.accounts))} />
-              <Fact label={t("功能扩展")} value={String(sections.integrations.length)} />
+              {sections.integrations.length > 0 && (
+                <Fact label={t("功能扩展")} value={String(sections.integrations.length)} />
+              )}
             </div>
           </div>
           <div className={styles.pluginFilters}>
@@ -181,7 +153,7 @@ export function PluginManagementPage() {
               value={search}
               onValueChange={setSearch}
               ariaLabel={t("搜索插件或扩展")}
-              placeholder={t("搜插件名称、账号或扩展…")}
+              placeholder={sections.integrations.length > 0 ? t("搜插件名称、账号或扩展…") : t("搜插件名称或账号…")}
             />
             <span className={toolbar.spacer} />
             <span className={toolbar.count}>{t("共 {count} 个插件", { count: plugins.length })}</span>
@@ -224,10 +196,7 @@ export function PluginManagementPage() {
                 {visibleIntegrations.map((plugin) => <IntegrationCard
                   key={plugin.id}
                   plugin={plugin}
-                  hostState={(plugin.integrations ?? []).some((integration) => integration.id === "antigravity")
-                    ? integrationHost
-                    : null}
-                  onOpen={(pluginId) => setSelected({ pluginId, mode: "integration" })}
+                  hostState={null}
                 />)}
               </div>
             </section>}
@@ -245,9 +214,13 @@ export function PluginManagementPage() {
       title={<PageTitle
         title={t("插件与扩展")}
         status={<StatusPill tone={runtimeTone}>{runtimeLabel}</StatusPill>}
-        meta={t("插件运行时 {version} · 账号接入第三方账号，功能扩展由宿主提供本机能力", {
-          version: pluginRuntime?.version || "—",
-        })}
+        meta={sections.integrations.length > 0
+          ? t("插件运行时 {version} · 账号接入第三方账号，功能扩展由宿主提供本机能力", {
+              version: pluginRuntime?.version || "—",
+            })
+          : t("插件运行时 {version} · 接入第三方订阅账号与模型", {
+              version: pluginRuntime?.version || "—",
+            })}
       />}
       sections={[{
         key: "installed-plugins",
@@ -264,21 +237,15 @@ export function PluginManagementPage() {
     <Modal
       fullHeight
       open={selectedPlugin !== null}
-      title={selected?.mode === "integration"
-        ? t("{name} 集成", { name: selectedPlugin?.name ?? "" })
-        : selected?.mode === "settings"
-          ? t("{name} 账号管理", { name: selectedPlugin?.name ?? "" })
-          : t("添加 {name} 账号", { name: selectedPlugin?.name ?? "" })}
+      title={selected?.mode === "settings"
+        ? t("{name} 账号管理", { name: selectedPlugin?.name ?? "" })
+        : t("添加 {name} 账号", { name: selectedPlugin?.name ?? "" })}
       onClose={() => setSelected(null)}
-      // 集成面板是一次「看状态 / 应用」的对话，不是编辑表单：底部只留一个「关闭」，
-      // 不再放一个同样什么都没改就关掉的「取消」。
-      closeLabel={selected?.mode === "integration" ? t("关闭") : undefined}
-      onSubmit={selected?.mode === "integration" ? undefined : () => setSelected(null)}
+      onSubmit={() => setSelected(null)}
       submitLabel={t("确定")}
     >
       {selected?.mode === "add" && selectedPlugin && <PluginAddPanel plugin={selectedPlugin} onConfigured={() => setSelected(null)} />}
       {selected?.mode === "settings" && selectedPlugin && <PluginSettingsPanel plugin={selectedPlugin} />}
-      {selected?.mode === "integration" && selectedPlugin && <AntigravityPanel />}
     </Modal>
   </>;
 }

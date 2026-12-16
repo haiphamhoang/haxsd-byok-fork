@@ -33,7 +33,18 @@ import type {
 import { inferModelFamily } from "../shared/utils/modelFamily";
 
 const API_ROOT = "/__byok-api__/api";
-const FIXED_NOW = Date.UTC(2026, 7, 27, 8, 0, 0);
+const DEMO_NOW = Date.now();
+
+function demoUrlPreferences(): Pick<DesktopSettings, "theme" | "locale"> {
+  const search = typeof window !== "undefined" ? window.location?.search ?? "" : "";
+  const params = new URLSearchParams(search);
+  const theme = params.get("theme");
+  const locale = params.get("locale");
+  return {
+    theme: theme === "midnight" || theme === "default-dark" || theme === "default-light" ? theme : "default-dark",
+    locale: locale === "zh-CN" || locale === "en-US" || locale === "ru-RU" ? locale : "zh-CN",
+  };
+}
 
 const models: Model[] = [
   createModel({ hash: "mock-claude-sonnet", order: 1, name: "Claude Sonnet 4", type: "anthropic", url: "https://api.anthropic.com", modelId: "claude-sonnet-4-20250514" }),
@@ -76,7 +87,7 @@ let calls: LlmCall[] = Array.from({ length: 24 }, (_, index) => {
     fast: index % 3 === 0,
     status: failed ? "failed" : "completed",
     finish_reason: failed ? null : "stop",
-    created_at_ms: FIXED_NOW - index * 3 * 60_000,
+    created_at_ms: DEMO_NOW - index * 3 * 60_000,
     ttfb_ms: 210 + index * 13,
     ttfr_ms: 290 + index * 15,
     ttft_ms: 370 + index * 17,
@@ -94,6 +105,10 @@ let calls: LlmCall[] = Array.from({ length: 24 }, (_, index) => {
     error_message: failed ? "Mock provider rate limit" : null,
     detailed: true,
     purpose: "chat",
+    thinking_chars: index === 0 || index === 4 ? 640 : 0,
+    effort_fallback_retries: index === 1 ? 1 : 0,
+    thinking_degraded: index === 1 ? "adaptive_thinking_fallback,effort_fallback" : null,
+    max_tokens_fallback: index === 4,
   };
 });
 
@@ -195,7 +210,7 @@ let pricingSettings: TokenPricingSettings = {
 };
 let detailed = true;
 let portSettings = { proxy_port: 0, service_port: 0 };
-let desktopSettings: DesktopSettings = { silent_start: false, show_dock_icon: true, developer_mode: false };
+let desktopSettings: DesktopSettings = { silent_start: false, show_dock_icon: true, developer_mode: false, visible_harness_clients: null, ...demoUrlPreferences() };
 let proxySettings: ProxySettings = {
   mode: "default",
   address: "",
@@ -258,42 +273,7 @@ let antigravityLastError: string | null = null;
 const antigravityBusyPorts = [43_120];
 const antigravityHubExe = "C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe";
 
-const orchestratorPlusIcon = `data:image/svg+xml,${encodeURIComponent(
-  "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='#2563eb'/><circle cx='20' cy='20' r='6' fill='white'/><circle cx='44' cy='20' r='6' fill='white' opacity='.8'/><circle cx='32' cy='44' r='6' fill='white' opacity='.9'/><path d='M20 20h24M20 20l9 18M44 20l-9 18' stroke='white' stroke-width='2.5' stroke-linecap='round' fill='none' opacity='.7'/></svg>",
-)}`;
-
-// 与 server/plugins/build-in/orchestrator-plus/{plugin.json,main.ts} 对齐：版本、集成 id、
-// 描述与只读 action 都来自真实插件定义（写操作在宿主控制面，插件不声明）。demo-contract
-// 测试会直接对照这两个文件，改插件时这里必须一起改。图标在真实宿主里由插件提供，演示里
-// 内联一份同形状的 SVG。
-const demoPlugins: PluginDescriptor[] = [{
-  id: "dev.cursorbyok.plugins.orchestrator-plus",
-  name: "Orchestrator++",
-  version: "0.2.3",
-  author: "haxsd",
-  icon: orchestratorPlusIcon,
-  providers: [],
-  resources: [],
-  integrations: [{
-    id: "antigravity",
-    displayName: {
-      "zh-CN": "Antigravity 接入",
-      "en-US": "Antigravity integration",
-      "ru-RU": "Интеграция с Antigravity",
-    },
-    description: {
-      "zh-CN": "从宿主读取 Antigravity 接入状态。",
-      "en-US": "Read the Antigravity integration status from the host.",
-      "ru-RU": "Читать состояние интеграции Antigravity из хоста.",
-    },
-    actions: [{
-      id: "status",
-      displayName: { "zh-CN": "读取状态", "en-US": "Read status", "ru-RU": "Прочитать состояние" },
-      description: null,
-      destructive: false,
-    }],
-  }],
-}];
+const demoPlugins: PluginDescriptor[] = [];
 
 /** 与真实服务端一致：绑定为空表示“暴露全部模型”，非空时只暴露被绑定的模型。 */
 function antigravityModelStatuses() {
@@ -325,6 +305,9 @@ function antigravityStatus(): AntigravityStatus {
     enabled: antigravitySettings.enabled,
     port: antigravitySettings.port,
     listening,
+    hubRunning: listening,
+    hubConnected: listening,
+    lastHubSeenAtMs: listening ? Date.now() : null,
     error: antigravityLastError,
     hubExe: listening ? antigravityHubExe : null,
     models: antigravityModelStatuses(),
@@ -332,6 +315,7 @@ function antigravityStatus(): AntigravityStatus {
 }
 
 export function installDemoApi() {
+  desktopSettings = { ...desktopSettings, ...demoUrlPreferences() };
   const nativeFetch = window.fetch.bind(window);
 
   window.fetch = async (input, init) => {
@@ -406,6 +390,60 @@ export function installDemoApi() {
     if (path === "/models/import-v0049") return json({ imported: 0, skipped: 0, total: 0 });
     if (/^\/models\/[^/]+\/test\/[^/]+$/.test(path) && method === "POST") {
       return json({ duration_ms: 1_284, first_valid_response_ms: 418, output_tokens: 42, tokens_per_second: 38.6, tokens_estimated: false, output: "Mock connectivity test passed." });
+    }
+    if (/^\/models\/[^/]+\/probe\/[^/]+$/.test(path) && method === "POST") {
+      const modelHash = decodeURIComponent(path.split("/")[2] ?? "");
+      const model = models.find((item) => item.model_hash === modelHash) ?? models[0];
+      const isAnthropic = model.type === "anthropic";
+      const effectiveMaxOutput = isAnthropic
+        ? (model.anthropic_max_tokens ?? 64_000)
+        : (model.max_completion_tokens ?? 64_000);
+      return json({
+        model_hash: model.model_hash,
+        model_id: model.model_id,
+        provider_type: isAnthropic ? "anthropic" : (model.openai_endpoint === "/v1/responses" ? "openai-responses" : "openai-chat"),
+        duration_ms: 2_140,
+        effective_max_output_tokens: effectiveMaxOutput,
+        max_output_fallback: false,
+        checks: [
+          {
+            id: "output_limit",
+            status: "pass",
+            summary: `生效输出上限 ${effectiveMaxOutput}`,
+            code: isAnthropic ? "anthropic_output_limit_pass" : "output_limit_configured",
+            meta: { tokens: effectiveMaxOutput },
+            detail: null,
+            duration_ms: 0,
+          },
+          {
+            id: "thinking",
+            status: "pass",
+            summary: "已观测到思考输出",
+            code: "thinking_observed",
+            meta: { thinking_chars: 186, reasoning_tokens: 0 },
+            detail: "观测到 thinking_chars=186",
+            duration_ms: 820,
+          },
+          {
+            id: "tools",
+            status: "pass",
+            summary: "成功并行生成两个合法工具调用",
+            code: "tools_parallel_pass",
+            meta: { tools: ["get_weather", "get_time"] },
+            detail: "tools=get_weather,get_time",
+            duration_ms: 910,
+          },
+          {
+            id: "cache",
+            status: "pass",
+            summary: "第 2 轮命中提示缓存（cache_read_tokens=2048）",
+            code: "cache_hit",
+            meta: { cache_read_tokens: 2048, cache_write_tokens: 0 },
+            detail: "cache_read_tokens=2048; cache_write_tokens=0",
+            duration_ms: 410,
+          },
+        ],
+      });
     }
     if (/^\/models\/[^/]+\/test\/[^/]+$/.test(path) || /^\/models\/[^/]+$/.test(path)) {
       return method === "DELETE" ? empty() : json(models[0]);
@@ -785,8 +823,8 @@ function createModel({ hash, order, name, type, url, modelId, endpoint = "/v1/re
     anthropic_thinking_effort: type === "anthropic" ? "high" : null,
     thinking_budget_tokens: null,
     supports_images: true,
-    created_at_ms: FIXED_NOW - order * 86_400_000,
-    updated_at_ms: FIXED_NOW,
+    created_at_ms: DEMO_NOW - order * 86_400_000,
+    updated_at_ms: DEMO_NOW,
   };
 }
 
@@ -797,7 +835,7 @@ function createOverview(params: URLSearchParams): Overview {
   const granularity = duration <= 2 * 60 * 60_000 ? "minute" : duration <= 2 * 86_400_000 ? "hour" : "day";
   const step = granularity === "minute" ? 60_000 : granularity === "hour" ? 3_600_000 : 86_400_000;
   const count = granularity === "minute" ? Math.min(60, Math.max(10, Math.ceil(duration / step))) : granularity === "hour" ? Math.min(24, Math.max(8, Math.ceil(duration / step))) : Math.min(365, Math.max(7, Math.ceil(duration / step)));
-  const series = createSeries(count, step, Number.isFinite(end) && end > 0 ? end : FIXED_NOW);
+  const series = createSeries(count, step, Number.isFinite(end) && end > 0 ? end : Date.now());
   const totals = series.reduce((sum, bucket) => ({
     input: sum.input + bucket.input_tokens,
     cacheRead: sum.cacheRead + bucket.cache_read_tokens,
@@ -881,17 +919,25 @@ function createCallPage(params: URLSearchParams) {
   const from = params.get("from_ms");
   const to = params.get("to_ms");
   const term = params.get("q")?.trim().toLowerCase() || "";
+  const degradedOnly = params.get("degraded_only") === "true";
 
   const matchesStatus = (call: LlmCall) => status === "completed" ? call.status === "completed"
     : status === "failed" ? call.status === "failed" || call.status === "error"
     : status === "other" ? call.status !== "completed" && call.status !== "failed" && call.status !== "error"
     : true;
 
+  const isDegraded = (call: LlmCall) => call.route === "local_byok" && (
+    Boolean(call.thinking_degraded?.trim())
+    || (call.effort_fallback_retries ?? 0) > 0
+    || Boolean(call.max_tokens_fallback)
+  );
+
   const base = calls.filter((call) => {
     if (client && call.client_source !== client) return false;
     if (!matchesStatus(call)) return false;
     if (route === "byok" && call.route !== "local_byok") return false;
     if (route === "official" && call.route !== "cursor_official") return false;
+    if (degradedOnly && !isDegraded(call)) return false;
     if (from && call.created_at_ms < Number(from)) return false;
     if (to && call.created_at_ms > Number(to)) return false;
     if (term && ![call.display_name, call.model_id, call.call_id, call.conversation_id, call.status]
