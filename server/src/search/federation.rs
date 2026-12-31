@@ -1,7 +1,17 @@
 //! Aggregates and ranks results from search sources.
+//!
+//! `WebSearch` has two shapes:
+//! - `WebSearch::with_engines(..)` / `built_in()` — fixed engine list, direct client. Used
+//!   by tests and store-less callers; always `Multiple` with no credentials.
+//! - `WebSearch::managed(store)` — production. Reads `store.web_search_settings()` on every
+//!   `search()` (one row, cheap), builds the eligible engines for the saved toggle set and
+//!   keys, and applies the saved strategy. When nothing is enabled/eligible it returns a
+//!   typed error **before** building a client or touching the network — disabling all local
+//!   search must be silent, not a hang or a stray request.
 use std::{
     cmp::Ordering,
     collections::HashMap,
+    hash::{Hash, Hasher},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -9,9 +19,9 @@ use std::{
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use tokio::sync::OnceCell;
 
-use crate::store::Store;
+use crate::store::{CustomSearchProvider, SearchStrategy, Store, WebSearchSettings};
 
-use super::{catalog, SearchEngine, SearchHit};
+use super::{catalog, catalog_entries, SearchEngine, SearchHit};
 
 const RRF_K: f64 = 60.0;
 const MAX_RESULTS: usize = 15;
@@ -22,9 +32,157 @@ const MAX_RESULTS: usize = 15;
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const CACHE_ENTRIES: usize = 16;
 
-/// 查询 → (写入时刻, 结果)。缓存随 `WebSearch` 实例存活：一次 run 的引擎集合是固定的，
-/// 换引擎配置后不会命中上一次 run 的旧结果。
+/// 缓存键 = query + 本次生效的引擎指纹（策略 / 启用集 / 凭据存在与否）。用户在设置页
+/// 改了开关或填了 Key 之后，下一次搜索不会命中按旧集合合并的旧结果。
 type ResultCache = HashMap<String, (Instant, Vec<SearchHit>)>;
+
+/// A fully resolved search request: which engines to call and how to combine them.
+#[derive(Clone)]
+pub struct SearchPlan {
+    pub engines: Vec<SearchEngine>,
+    pub strategy: SearchStrategy,
+    pub fingerprint: String,
+}
+
+impl SearchPlan {
+    /// Engine ids in dispatch order (for tests and debug logs).
+    pub fn ids(&self) -> Vec<&str> {
+        self.engines.iter().map(SearchEngine::id).collect()
+    }
+
+    /// The single chosen engine in single-engine mode; `None` for multiple mode.
+    pub fn single_engine(&self) -> Option<&SearchEngine> {
+        (self.strategy == SearchStrategy::Single)
+            .then(|| self.engines.first())
+            .flatten()
+    }
+}
+
+impl SearchPlan {
+    /// Build the plan from saved settings. Returns `Err(SearchError)` with the
+    /// "disabled" wording when no engine is enabled/eligible — callers return it without
+    /// constructing an HTTP client.
+    pub(crate) fn from_settings(settings: &WebSearchSettings) -> Result<Self, SearchError> {
+        let entries = catalog::entries();
+        let eligible = settings.eligible_ids();
+        if eligible.is_empty() {
+            if settings.enabled.is_empty() {
+                return Err(SearchError(
+                    "local web search is disabled in Settings → Network → Web search. Use another available search tool (an MCP search tool, or the provider's built-in web search), or answer without web results.".to_owned(),
+                ));
+            }
+            let known: Vec<&str> = settings
+                .enabled
+                .iter()
+                .map(String::as_str)
+                .filter(|id| {
+                    entries.iter().any(|e| e.id == *id)
+                        || settings.custom_providers.iter().any(|c| c.id == *id)
+                })
+                .collect();
+            if known.is_empty() {
+                return Err(SearchError(
+                    "no eligible local search engine: all enabled engine ids are unknown"
+                        .to_owned(),
+                ));
+            }
+            let missing: Vec<&str> = known
+                .iter()
+                .copied()
+                .filter(|id| {
+                    entries
+                        .iter()
+                        .any(|e| e.id == *id && e.auth == super::AuthKind::Required)
+                        || settings
+                            .custom_providers
+                            .iter()
+                            .any(|c| c.id == *id && c.accepts_key())
+                })
+                .collect();
+            if missing.is_empty() {
+                return Err(SearchError(
+                    "no eligible local search engine: enabled engines are unavailable".to_owned(),
+                ));
+            }
+            return Err(SearchError(format!(
+                "no eligible local search engine: every enabled API provider needs an API key (missing: {})",
+                missing.join(", ")
+            )));
+        }
+        let chosen: Vec<String> = match settings.strategy {
+            SearchStrategy::Multiple => eligible,
+            SearchStrategy::Single => {
+                // Preferred engine if it is enabled and eligible; otherwise the first
+                // eligible one in catalog order.
+                let preferred = settings
+                    .single_provider
+                    .as_deref()
+                    .filter(|id| eligible.iter().any(|entry| entry == id))
+                    .map(str::to_owned);
+                vec![preferred.unwrap_or_else(|| eligible[0].clone())]
+            }
+        };
+        let mut engines = Vec::with_capacity(chosen.len());
+        let mut built_ids = Vec::with_capacity(chosen.len());
+        let mut key_flags = Vec::with_capacity(chosen.len());
+        let mut custom_fingerprints = Vec::new();
+        for id in &chosen {
+            let built = if let Some(engine) = catalog::engine(id, settings.key(id)) {
+                Some(engine)
+            } else if let Some(custom) = settings
+                .custom_providers
+                .iter()
+                .find(|entry| entry.id == *id)
+            {
+                match super::ApiEngine::from_custom(custom, None, settings.key(id)) {
+                    Ok(engine) => {
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        serde_json::to_string(custom)
+                            .unwrap_or_default()
+                            .hash(&mut hasher);
+                        custom_fingerprints.push(format!("{id}:{:016x}", hasher.finish()));
+                        Some(SearchEngine::Api(engine))
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            provider = id.as_str(),
+                            %error,
+                            "skipping invalid custom web search provider"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(engine) = built {
+                built_ids.push(id.as_str());
+                key_flags.push(format!(
+                    "{id}:{}",
+                    settings.key(id).map(|_| "key").unwrap_or("nokey")
+                ));
+                engines.push(engine);
+            }
+        }
+        if engines.is_empty() {
+            return Err(SearchError(
+                "no eligible local search engine: enabled engines are unavailable".to_owned(),
+            ));
+        }
+        let fingerprint = format!(
+            "{:?}|{}|{}|{}",
+            settings.strategy,
+            built_ids.join(","),
+            key_flags.join(","),
+            custom_fingerprints.join(",")
+        );
+        Ok(Self {
+            engines,
+            strategy: settings.strategy,
+            fingerprint,
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct WebSearch {
@@ -47,20 +205,30 @@ enum SearchClient {
 
 #[derive(Debug, thiserror::Error)]
 #[error("web search failed: {0}")]
-pub struct SearchError(String);
+pub struct SearchError(pub(crate) String);
+
+impl SearchError {
+    /// True when no local engine was enabled/eligible (as opposed to every enabled
+    /// engine failing on the network). Let fictional callers word their fallback apart.
+    pub fn is_disabled(&self) -> bool {
+        self.0.starts_with("local web search is disabled")
+    }
+}
 
 impl WebSearch {
+    /// Fixed catalog with credentials ignored (keyed providers are not included).
     pub fn built_in() -> Self {
         Self::with_engines(catalog::engines())
     }
 
-    pub(crate) fn managed(store: Store) -> Self {
+    /// Production constructor: settings-driven engines (see the module docs).
+    pub fn managed(store: Store) -> Self {
         Self {
             client: SearchClient::Managed {
                 store,
                 client: Arc::new(OnceCell::new()),
             },
-            engines: catalog::engines(),
+            engines: Vec::new(),
             cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
@@ -77,8 +245,33 @@ impl WebSearch {
         }
     }
 
-    pub fn engine_ids(&self) -> Vec<&'static str> {
+    pub fn engine_ids(&self) -> Vec<&str> {
         self.engines.iter().map(SearchEngine::id).collect()
+    }
+
+    /// Resolve the engines for this call. `managed` reads the saved settings;
+    /// fixed instances use their own engine list (fingerprint is that list's ids).
+    async fn plan(&self) -> Result<SearchPlan, SearchError> {
+        match &self.client {
+            SearchClient::Managed { store, .. } => {
+                let settings = store.web_search_settings().await.map_err(|error| {
+                    SearchError(format!("cannot read web search settings: {error}"))
+                })?;
+                SearchPlan::from_settings(&settings)
+            }
+            SearchClient::Direct(_) => Ok(SearchPlan {
+                engines: self.engines.clone(),
+                strategy: SearchStrategy::Multiple,
+                fingerprint: format!(
+                    "fixed|{}",
+                    self.engines
+                        .iter()
+                        .map(SearchEngine::id)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            }),
+        }
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<SearchHit>, SearchError> {
@@ -86,7 +279,11 @@ impl WebSearch {
         if query.is_empty() {
             return Err(SearchError("query is empty".into()));
         }
-        if let Some(cached) = self.cached_results(query) {
+        // Resolve before looking at the cache: a settings change since the last call
+        // must not serve results merged under the old engine set.
+        let plan = self.plan().await?;
+        let cache_key = format!("{}|{}", plan.fingerprint, query);
+        if let Some(cached) = self.cached_results(&cache_key) {
             tracing::debug!(
                 query,
                 results = cached.len(),
@@ -94,10 +291,61 @@ impl WebSearch {
             );
             return Ok(cached);
         }
+        if plan.engines.is_empty() {
+            return Err(SearchError(
+                "local web search has no engines: the catalog is empty".to_owned(),
+            ));
+        }
         let client = self.client().await?;
-        let mut pending = self
-            .engines
-            .iter()
+        let results = match plan.strategy {
+            SearchStrategy::Single => self.search_single(&client, query, &plan).await?,
+            SearchStrategy::Multiple => self.search_multiple(&client, query, &plan).await?,
+        };
+        self.remember_results(&cache_key, &results);
+        Ok(results)
+    }
+
+    /// Exactly one engine. Its failure is the call's failure — no silent fallback to a
+    /// different provider in the same call (the user asked for that engine specifically).
+    async fn search_single(
+        &self,
+        client: &reqwest::Client,
+        query: &str,
+        plan: &SearchPlan,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        let engine = &plan.engines[0];
+        let id = engine.id();
+        let results =
+            match tokio::time::timeout(Duration::from_secs(10), engine.search(client, query)).await
+            {
+                Ok(Ok(results)) if !results.is_empty() => results,
+                Ok(Ok(_)) => {
+                    return Err(SearchError(format!("no results from engine {id}")));
+                }
+                Ok(Err(error)) => {
+                    return Err(SearchError(format!("engine {id} failed: {error}")));
+                }
+                Err(_) => {
+                    return Err(SearchError(format!("engine {id} timed out after 10s")));
+                }
+            };
+        let mut results = results;
+        results.truncate(MAX_RESULTS);
+        Ok(results)
+    }
+
+    async fn search_multiple(
+        &self,
+        client: &reqwest::Client,
+        query: &str,
+        plan: &SearchPlan,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        // 商业 API 引擎排在默认免费源之前派发，避免默认开启的多个免费源占满出网名额
+        // 并在达到目标结果数时提前取消，导致用户配置 Key 的付费引擎永远轮不到。
+        let mut ordered = plan.engines.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|engine| !matches!(engine, SearchEngine::Api(_)));
+        let mut pending = ordered
+            .into_iter()
             .map(|engine| {
                 let id = engine.id();
                 let client = client.clone();
@@ -164,7 +412,6 @@ impl WebSearch {
                 .then_with(|| left.url.cmp(&right.url))
         });
         results.truncate(MAX_RESULTS);
-        self.remember_results(query, &results);
         Ok(results)
     }
 
@@ -184,15 +431,15 @@ impl WebSearch {
 }
 
 impl WebSearch {
-    fn cached_results(&self, query: &str) -> Option<Vec<SearchHit>> {
+    fn cached_results(&self, cache_key: &str) -> Option<Vec<SearchHit>> {
         let cache = self.cache.lock();
-        let (at, hits) = cache.get(query)?;
+        let (at, hits) = cache.get(cache_key)?;
         (at.elapsed() < CACHE_TTL).then(|| hits.clone())
     }
 
-    fn remember_results(&self, query: &str, hits: &[SearchHit]) {
+    fn remember_results(&self, cache_key: &str, hits: &[SearchHit]) {
         let mut cache = self.cache.lock();
-        if cache.len() >= CACHE_ENTRIES && !cache.contains_key(query) {
+        if cache.len() >= CACHE_ENTRIES && !cache.contains_key(cache_key) {
             let oldest = cache
                 .iter()
                 .min_by_key(|(_, (at, _))| *at)
@@ -201,8 +448,44 @@ impl WebSearch {
                 cache.remove(&oldest);
             }
         }
-        cache.insert(query.to_owned(), (Instant::now(), hits.to_vec()));
+        cache.insert(cache_key.to_owned(), (Instant::now(), hits.to_vec()));
     }
+}
+
+/// Resolve the dispatch plan for a set of settings. Pure; no I/O, no network.
+/// Exposed so callers (and tests) can verify strategy/eligibility without building a
+/// `WebSearch`.
+pub fn resolve_plan(settings: &WebSearchSettings) -> Result<SearchPlan, SearchError> {
+    SearchPlan::from_settings(settings)
+}
+
+/// Plan engine ids for one saved settings value (convenience for tests/CLI).
+pub fn resolve_plan_ids(settings: &WebSearchSettings) -> Result<Vec<String>, SearchError> {
+    let plan = resolve_plan(settings)?;
+    Ok(plan.ids().into_iter().map(str::to_owned).collect())
+}
+
+/// Build a catalog API engine pointed at `origin` (tests: loopback stub) with `key`.
+/// Preserves any query template from the catalog URL when `origin` has no query string.
+/// `id` must be one of the `api` rows in the catalog.
+pub fn build_api_engine(id: &str, origin: &str, key: Option<&str>) -> Option<SearchEngine> {
+    let config = catalog::api_config(id)?;
+    Some(SearchEngine::Api(super::ApiEngine::from_config(
+        &config,
+        Some(origin),
+        key,
+    )))
+}
+
+/// Build a user-defined API engine pointed at `origin` (tests: loopback stub) with `key`.
+pub fn build_custom_api_engine(
+    provider: &CustomSearchProvider,
+    origin: Option<&str>,
+    key: Option<&str>,
+) -> Result<SearchEngine, String> {
+    Ok(SearchEngine::Api(super::ApiEngine::from_custom(
+        provider, origin, key,
+    )?))
 }
 
 impl Default for WebSearch {
@@ -211,7 +494,119 @@ impl Default for WebSearch {
     }
 }
 
-fn merge(merged: &mut HashMap<String, SearchHit>, engine: &'static str, results: Vec<SearchHit>) {
+/// Run one real search with a single named provider (the settings panel's "Test"
+/// button). The panel passes a fresh key when the user just typed one; otherwise the
+/// stored key is used. Returns hits count + first title only — never echoes a key or a
+/// provider error body.
+pub async fn test_provider(
+    store: &Store,
+    id: &str,
+    override_key: Option<&str>,
+    custom_provider: Option<&CustomSearchProvider>,
+) -> Result<(usize, Option<String>, u64), String> {
+    let engine = if let Some(draft) = custom_provider {
+        let normalized = draft.clone().normalized();
+        normalized.validate().map_err(|error| error.to_string())?;
+        let key = if normalized.accepts_key() {
+            let override_trimmed = override_key
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned);
+            match override_trimmed {
+                Some(key) => Some(key),
+                None => {
+                    let settings = store
+                        .web_search_settings()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    settings
+                        .custom_providers
+                        .iter()
+                        .find(|entry| entry.id == normalized.id)
+                        .filter(|saved| {
+                            let saved_origin =
+                                url::Url::parse(&saved.url).ok().map(|url| url.origin());
+                            let draft_origin = url::Url::parse(&normalized.url)
+                                .ok()
+                                .map(|url| url.origin());
+                            saved_origin.is_some()
+                                && saved_origin == draft_origin
+                                && saved
+                                    .auth_header
+                                    .eq_ignore_ascii_case(&normalized.auth_header)
+                        })
+                        .and_then(|_| settings.key(&normalized.id).map(str::to_owned))
+                }
+            }
+        } else {
+            None
+        };
+        SearchEngine::Api(super::ApiEngine::from_custom(
+            &normalized,
+            None,
+            key.as_deref(),
+        )?)
+    } else if let Some(entry) = catalog_entries().into_iter().find(|entry| entry.id == id) {
+        if entry.auth == super::AuthKind::None {
+            return Err(format!("{id} needs no API key and cannot be tested here"));
+        }
+        let stored = if entry.accepts_key {
+            store
+                .web_search_settings()
+                .await
+                .map_err(|error| error.to_string())?
+                .key(entry.id)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let key = override_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .or(stored);
+        catalog::engine(entry.id, key.as_deref())
+            .ok_or_else(|| format!("unsupported engine: {id}"))?
+    } else {
+        let settings = store
+            .web_search_settings()
+            .await
+            .map_err(|error| error.to_string())?;
+        let custom = settings
+            .custom_providers
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| format!("unknown web search engine: {id}"))?;
+        let key = if custom.accepts_key() {
+            let override_trimmed = override_key
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned);
+            override_trimmed.or_else(|| settings.key(&custom.id).map(str::to_owned))
+        } else {
+            None
+        };
+        SearchEngine::Api(super::ApiEngine::from_custom(custom, None, key.as_deref())?)
+    };
+    let client = crate::network::client(store)
+        .await
+        .map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let result =
+        tokio::time::timeout(Duration::from_secs(12), engine.search(&client, "Wikipedia")).await;
+    let elapsed = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(Ok(hits)) => Ok((
+            hits.len(),
+            hits.first().map(|hit| hit.title.clone()),
+            elapsed,
+        )),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("request timed out after 12s".to_owned()),
+    }
+}
+
+fn merge(merged: &mut HashMap<String, SearchHit>, engine: &str, results: Vec<SearchHit>) {
     for (rank, mut result) in results.into_iter().enumerate() {
         let score = 1.0 / (RRF_K + rank as f64 + 1.0);
         match merged.get_mut(&result.url) {
@@ -220,9 +615,9 @@ fn merge(merged: &mut HashMap<String, SearchHit>, engine: &'static str, results:
                 // engine listing a URL more than once is still one list, so
                 // only its best rank counts; a later repeat contributes
                 // nothing but its snippet.
-                if !existing.engines.contains(&engine) {
+                if !existing.engines.iter().any(|id| id == engine) {
                     existing.score += score;
-                    existing.engines.push(engine);
+                    existing.engines.push(engine.to_owned());
                 }
                 if result.chunk.len() > existing.chunk.len() {
                     existing.chunk = result.chunk;

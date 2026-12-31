@@ -11,6 +11,7 @@ import type {
   CodexStatus,
   CodexUiCacheStatus,
   CompactionSettings,
+  CustomSearchProvider,
   CursorHarnessStatus,
   CursorMode,
   DesktopSettings,
@@ -19,6 +20,11 @@ import type {
   DevinHostStatus,
   DevinSettings,
   ExternalApiSettings,
+  SearchStrategy,
+  WebSearchProvider,
+  WebSearchSettingsInput,
+  WebSearchSettingsView,
+  WebSearchTestResult,
   LlmCall,
   Model,
   ModelTokenPricing,
@@ -263,6 +269,71 @@ let compactionSettings: CompactionSettings = {
 };
 let visionSettings: VisionSettings = { mode: "disabled" };
 let externalApiSettings: ExternalApiSettings = { enabled: false, api_key: "" };
+
+// 与 server/src/search/catalog.rs 的默认值保持一致（演示模式不连服务端，状态只在本页内存里）。
+function demoWebSearchProviders(): WebSearchProvider[] {
+  const row = (id: string, kind: string, requires_key: boolean, keyless_allowed: boolean, accepts_key: boolean, default_enabled: boolean): WebSearchProvider => ({
+    id, name: id, kind, requires_key, keyless_allowed, accepts_key, key_configured: false, enabled: default_enabled, docs_url: "https://example.com", default_enabled, custom: false,
+  });
+  return [
+    row("bing", "html", false, true, false, true),
+    row("brave", "html", false, true, false, false),
+    row("yahoo", "html", false, true, false, true),
+    row("mojeek", "html", false, true, false, true),
+    row("baidu", "html", false, true, false, false),
+    row("duckduckgo_lite", "html", false, true, false, false),
+    row("wikipedia", "json", false, true, false, true),
+    row("github", "html", false, true, false, true),
+    row("stackoverflow", "json", false, true, false, true),
+    row("crates_io", "json", false, true, false, true),
+    row("npm", "json", false, true, false, true),
+    row("pypi", "html", false, true, false, true),
+    row("arxiv", "html", false, true, false, true),
+    row("deepseek", "api", true, false, true, false),
+    row("tavily", "api", true, false, true, false),
+    row("brave_api", "api", true, false, true, false),
+    row("exa", "api", true, false, true, false),
+    row("serper", "api", true, false, true, false),
+    row("bocha", "api", true, false, true, false),
+    row("zhipu", "api", true, false, true, false),
+    row("firecrawl", "api", true, false, true, false),
+  ];
+}
+let demoWebSearchKeys = new Set<string>();
+const demoWebSearchBase = demoWebSearchProviders();
+let webSearchSettings: WebSearchSettingsView = {
+  strategy: "multiple",
+  enabled: demoWebSearchBase.filter(p => p.default_enabled).map(p => p.id),
+  single_provider: null,
+  providers: demoWebSearchBase,
+  custom_providers: [],
+};
+function demoWebSearchView(): WebSearchSettingsView {
+  const customRows: WebSearchProvider[] = webSearchSettings.custom_providers.map(provider => {
+    const acceptsKey = provider.auth_header.trim().length > 0;
+    return {
+      id: provider.id,
+      name: provider.name,
+      kind: "api",
+      requires_key: acceptsKey,
+      keyless_allowed: !acceptsKey,
+      accepts_key: acceptsKey,
+      key_configured: acceptsKey && demoWebSearchKeys.has(provider.id),
+      enabled: webSearchSettings.enabled.includes(provider.id),
+      docs_url: provider.url,
+      default_enabled: false,
+      custom: true,
+    };
+  });
+  return {
+    ...webSearchSettings,
+    providers: [
+      ...demoWebSearchBase.map(p => ({ ...p, key_configured: demoWebSearchKeys.has(p.id), enabled: webSearchSettings.enabled.includes(p.id) })),
+      ...customRows,
+    ],
+    custom_providers: webSearchSettings.custom_providers.map(provider => ({ ...provider })),
+  };
+}
 // 演示数据：数据库文件大，但大头是已删除数据留下的空闲页；有效数据、调用明细、对话内容、
 // 抓取缓存与大工具结果各自单列，正好演示每项该用哪个动作。
 // `conversation_retention_days` 与真实服务端的回收常量一致（见 server/src/store/retention.rs）。
@@ -418,7 +489,6 @@ export function installDemoApi() {
     if (path === "/llm-calls/page") return json(createCallPage(url.searchParams));
     if (path.startsWith("/llm-calls/")) return json(createCallDetail(path.slice("/llm-calls/".length)));
     if (path === "/harness/cursor/status") return json(harnessStatus);
-    if (path === "/harness/cursor/launch") return json(harnessStatus);
     if (path === "/harness/cursor/ca/initialize") return json(harnessStatus);
     if (path === "/harness/cursor/mode") {
       const mode = ((body as { mode?: unknown } | null)?.mode ?? "official") as CursorMode;
@@ -574,6 +644,51 @@ export function installDemoApi() {
     if (path === "/settings/vision" && method === "PUT") {
       visionSettings = body as VisionSettings;
       return json(visionSettings);
+    }
+    if (path === "/settings/web-search" && method === "GET") return json(demoWebSearchView());
+    if (path === "/settings/web-search" && method === "PUT") {
+      const next = (body ?? {}) as WebSearchSettingsInput;
+      for (const id of next.clear_keys ?? []) demoWebSearchKeys.delete(id);
+      for (const [id, key] of Object.entries(next.keys ?? {})) {
+        if (key.trim()) demoWebSearchKeys.add(id);
+      }
+      const current = demoWebSearchView();
+      const nextCustom: CustomSearchProvider[] = next.custom_providers !== undefined
+        ? next.custom_providers.map(provider => ({ ...provider }))
+        : current.custom_providers;
+      const customIds = new Set(nextCustom.map(provider => provider.id));
+      for (const id of [...demoWebSearchKeys]) {
+        if (id.startsWith("custom:") && !customIds.has(id)) demoWebSearchKeys.delete(id);
+      }
+      const enabled = new Set(next.enabled ?? []);
+      const allowedIds = new Set([
+        ...demoWebSearchBase.map(p => p.id),
+        ...nextCustom.map(p => p.id),
+      ]);
+      webSearchSettings = {
+        strategy: (next.strategy ?? "multiple") as SearchStrategy,
+        enabled: [...allowedIds].filter(id => enabled.has(id)),
+        single_provider: next.single_provider ?? null,
+        providers: current.providers,
+        custom_providers: nextCustom,
+      };
+      return json(demoWebSearchView());
+    }
+    if (path === "/settings/web-search/test" && method === "POST") {
+      const next = (body ?? {}) as { id?: string; key?: string; custom_provider?: CustomSearchProvider };
+      if (next.custom_provider) {
+        const needsKey = next.custom_provider.auth_header.trim().length > 0;
+        const hasKey = Boolean(next.key?.trim()) || demoWebSearchKeys.has(next.custom_provider.id ?? next.id ?? "");
+        const result: WebSearchTestResult = needsKey && !hasKey
+          ? { ok: false, hits: 0, duration_ms: 12, first_title: null, error: "demo: 缺少 API Key" }
+          : { ok: true, hits: 3, duration_ms: 128, first_title: "Demo custom search result", error: null };
+        return json(result);
+      }
+      const provider = demoWebSearchView().providers.find(p => p.id === next.id);
+      const result: WebSearchTestResult = !provider || provider.requires_key && !provider.key_configured && !next.key
+        ? { ok: false, hits: 0, duration_ms: 12, first_title: null, error: "demo: 缺少 API Key" }
+        : { ok: true, hits: 3, duration_ms: 128, first_title: "Demo search result", error: null };
+      return json(result);
     }
     if (path === "/settings/external-api" && method === "GET") return json(externalApiSettings);
     if (path === "/settings/external-api" && method === "PUT") {

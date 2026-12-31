@@ -662,6 +662,68 @@ export interface ExternalApiSettings {
   api_key: string;
 }
 
+/** 本机内置 WebSearch 工具的搜索策略。只影响内置引擎，不影响 MCP 搜索或模型服务商自带联网。 */
+export type SearchStrategy = "multiple" | "single";
+
+export type CustomSearchMethod = "GET" | "POST";
+
+/** 用户自定义的 REST 搜索源配置（非凭据字段；Key 单独通过 keys 保存，明文永不回传）。 */
+export interface CustomSearchProvider {
+  id: string;
+  name: string;
+  method: CustomSearchMethod;
+  url: string;
+  auth_header: string;
+  auth_prefix: string;
+  body_template: string;
+  items_path: string;
+  title_path: string;
+  link_path: string;
+  snippet_path: string;
+}
+
+/** 设置面板里的一行搜索源。凭据只以 `key_configured` 布尔值表示，明文永不回传。 */
+export interface WebSearchProvider {
+  id: string;
+  name: string;
+  kind: "html" | "json" | "api" | string;
+  requires_key: boolean;
+  keyless_allowed: boolean;
+  accepts_key: boolean;
+  key_configured: boolean;
+  enabled: boolean;
+  docs_url: string;
+  default_enabled: boolean;
+  custom?: boolean;
+}
+
+export interface WebSearchSettingsView {
+  strategy: SearchStrategy;
+  enabled: string[];
+  single_provider: string | null;
+  providers: WebSearchProvider[];
+  custom_providers: CustomSearchProvider[];
+}
+
+/** PUT /settings/web-search：keys 里空串表示沿用已保存的凭据；clear_keys 显式删除。 */
+export interface WebSearchSettingsInput {
+  strategy: SearchStrategy;
+  enabled: string[];
+  single_provider: string | null;
+  keys?: Record<string, string>;
+  clear_keys?: string[];
+  custom_providers?: CustomSearchProvider[];
+}
+
+/** "测试"按钮的结果：一次真实最小搜索。带 Key 的提供方测试会按其计费规则收费。 */
+export interface WebSearchTestResult {
+  ok: boolean;
+  hits: number;
+  duration_ms: number;
+  first_title: string | null;
+  error: string | null;
+}
+
 export interface CommitSettingsView extends CommitSettings {
   default_prompt: string;
 }
@@ -1879,8 +1941,6 @@ export const api = {
     await invoke("open_log_directory");
   },
   setCursorMode: (mode: CursorMode, force = false) => request<CursorHarnessStatus>("/harness/cursor/mode", { method: "PUT", body: JSON.stringify({ mode, force }) }),
-  /** 带本机代理环境变量启动 Cursor；`restart` 为真时先结束正在运行的那个。 */
-  launchCursor: (restart = true) => request<CursorHarnessStatus>("/harness/cursor/launch", { method: "POST", body: JSON.stringify({ restart }) }),
   calls: (signal?: AbortSignal) => request<unknown>("/llm-calls?limit=200", { signal }).then(rows => usableRows<LlmCall>(rows, "call_id", "调用记录").map(normalizeLlmCall)),
   /** 服务端筛选 + 分页：返回当页行、全匹配集统计与模型下拉项。 */
   callsPage: (query: CallPageQuery, signal?: AbortSignal) => {
@@ -1963,6 +2023,14 @@ export const api = {
   setVisionSettings: (settings: VisionSettings) => request<VisionSettings>("/settings/vision", { method: "PUT", body: JSON.stringify(settings) }),
   externalApiSettings: (signal?: AbortSignal) => request<ExternalApiSettings>("/settings/external-api", { signal }),
   setExternalApiSettings: (settings: ExternalApiSettings) => request<ExternalApiSettings>("/settings/external-api", { method: "PUT", body: JSON.stringify(settings) }),
+  webSearchSettings: (signal?: AbortSignal) => request<WebSearchSettingsView>("/settings/web-search", { signal }),
+  setWebSearchSettings: (settings: WebSearchSettingsInput) => request<WebSearchSettingsView>("/settings/web-search", { method: "PUT", body: JSON.stringify(settings) }),
+  testWebSearchProvider: (id: string, key?: string, customProvider?: CustomSearchProvider) => {
+    const payload: { id: string; key?: string; custom_provider?: CustomSearchProvider } = { id };
+    if (key !== undefined) payload.key = key;
+    if (customProvider !== undefined) payload.custom_provider = customProvider;
+    return request<WebSearchTestResult>("/settings/web-search/test", { method: "POST", body: JSON.stringify(payload) });
+  },
   pricingSettings: (signal?: AbortSignal) => request<TokenPricingSettings>("/settings/pricing", { signal }).then(usablePricing),
   setModelPricing: (modelHash: string, pricing: ModelTokenPricing) => request<TokenPricingSettings>(`/settings/pricing/${encodeURIComponent(modelHash)}`, { method: "PUT", body: JSON.stringify(pricing) }).then(usablePricing),
   removeModelPricing: (modelHash: string) => request<TokenPricingSettings>(`/settings/pricing/${encodeURIComponent(modelHash)}`, { method: "DELETE" }).then(usablePricing),
